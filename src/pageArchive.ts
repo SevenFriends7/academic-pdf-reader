@@ -38,6 +38,42 @@ export interface ArchivedParagraph {
   modelLatex?: string;
   /** 行内公式的模型结果（text = 残渣原文，latex = 模型还原） */
   modelInline?: Array<{ text?: string; latex?: string }>;
+  /** Indexed inline math tokens (`⟦M1⟧` -> `{ latex, rawText }`) for lossless restore during export */
+  inlineMathTokens?: Array<{ id: string; placeholder?: string; latex: string; rawText?: string }>;
+  /** Markdown table string when `type === 'table'` */
+  tableMarkdown?: string;
+}
+
+/**
+ * Restore `⟦M1⟧` / `[M1]` / `【M1】` placeholders inside archived translation text
+ * into `$latex$` for plain-text / PDF export (falling back cleanly to readable raw text).
+ */
+export function restoreArchivedInlineMath(text: string, para?: ArchivedParagraph): string {
+  const s = String(text || '');
+  if (!s) return '';
+  if (!/[⟦【〖\[]\s*M\d+/i.test(s)) return s;
+
+  const modelMap = new Map<string, string>();
+  (para?.modelInline || []).forEach(m => {
+    const key = String(m?.text || '').replace(/\s+/g, ' ').trim();
+    const tex = String(m?.latex || '').trim();
+    if (key && tex) modelMap.set(key, tex);
+  });
+  const tokenMap = new Map<string, string>();
+  (para?.inlineMathTokens || []).forEach(tok => {
+    const id = String(tok?.id || '').trim().toUpperCase();
+    if (!id) return;
+    const rawKey = String(tok?.rawText || '').replace(/\s+/g, ' ').trim();
+    const tex = (rawKey && modelMap.get(rawKey)) || String(tok?.latex || tok?.rawText || '').trim();
+    if (tex) tokenMap.set(id, tex);
+  });
+
+  return s.replace(/(?:⟦|【|〖|\[)\s*(M\d+)\s*(?:⟧|】|〗|\])/gi, (_full, idRaw: string) => {
+    const id = idRaw.toUpperCase();
+    const tex = tokenMap.get(id);
+    if (!tex) return `(${id})`;
+    return `$${tex}$`;
+  });
 }
 
 /**
@@ -146,6 +182,10 @@ export function mergeArchivedParagraphs(
     if ((!merged.modelInline || merged.modelInline.length === 0) && old.modelInline && old.modelInline.length) {
       merged.modelInline = old.modelInline;
     }
+    if ((!merged.inlineMathTokens || merged.inlineMathTokens.length === 0) && old.inlineMathTokens && old.inlineMathTokens.length) {
+      merged.inlineMathTokens = old.inlineMathTokens;
+    }
+    if (!merged.tableMarkdown && old.tableMarkdown) merged.tableMarkdown = old.tableMarkdown;
     return merged;
   });
 }

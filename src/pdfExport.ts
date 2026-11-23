@@ -18,7 +18,8 @@ import { AnnotationItem, PaperMetadata } from './notesStorage';
 import {
   ArchivedParagraph,
   resolveArchivedSentences,
-  resolveArchivedTranslation
+  resolveArchivedTranslation,
+  restoreArchivedInlineMath
 } from './pageArchive';
 
 export interface PdfExportOptions {
@@ -713,17 +714,20 @@ function writeHighlightSheet(
       });
     }
     if (zh) {
-      writer.paragraph(`译文：${zh}`, { size: 10.5, indent: 10, color: [0.07, 0.28, 0.5], spaceAfter: 2 });
-    } else if (entry?.para.type === 'formula') {
-      // 公式/符号段落没有可翻译的文字：写"无需翻译"，不要写成"还没有译文"让人以为失败了
+      writer.paragraph(`译文：${restoreArchivedInlineMath(zh, entry?.para)}`, { size: 10.5, indent: 10, color: [0.07, 0.28, 0.5], spaceAfter: 2 });
+    } else if (entry?.para.type === 'formula' || entry?.para.type === 'table') {
+      // 公式/表格段落没有常规散文译文：写"无需翻译"，不要写成"还没有译文"让人以为失败了
       formulaOnly++;
-      writer.paragraph('译文：（公式/符号段落，无需翻译）', {
-        size: 9.5,
-        indent: 10,
-        color: [0.45, 0.47, 0.55],
-        spaceAfter: 2,
-        lineGap: 3.6
-      });
+      writer.paragraph(
+        entry.para.type === 'table' ? '译文：（表格段落，原文结构已保留）' : '译文：（公式/符号段落，无需翻译）',
+        {
+          size: 9.5,
+          indent: 10,
+          color: [0.45, 0.47, 0.55],
+          spaceAfter: 2,
+          lineGap: 3.6
+        }
+      );
     } else {
       writer.paragraph(
         `译文：（这一条还没有译文——在阅读器里翻到第 ${pageNum} 页并按「整页翻译」译出后重新导出即可补齐）`,
@@ -776,7 +780,7 @@ function writeHighlightSheet(
     });
     others.forEach(e => {
       writer.paragraph(e.para.cleanText || '', { size: 9.5, color: [0.35, 0.36, 0.4], spaceAfter: 1, lineGap: 3.4 });
-      writer.paragraph(e.translation, { size: 9.5, color: [0.2, 0.35, 0.5], spaceAfter: 3, lineGap: 3.4 });
+      writer.paragraph(restoreArchivedInlineMath(e.translation, e.para), { size: 9.5, color: [0.2, 0.35, 0.5], spaceAfter: 3, lineGap: 3.4 });
     });
   }
 

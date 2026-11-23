@@ -68,25 +68,64 @@ def _log(msg):
 _CMD_RE = re.compile(r"\\[A-Za-z]+")
 
 
+_TEXT_ENV_CMDS = {"\\text", "\\mathrm", "\\operatorname", "\\mbox", "\\textbf", "\\textit", "\\textrm", "\\textsf"}
+
+
+def _collapse_text_env_group(inner: str) -> str:
+    """Within \\text{...}/\\mathrm{...}/\\operatorname{...}: merge token-split single letters (`A t t I D`) while keeping multi-letter words (`subject to`)."""
+    # Only merge runs of >= 3 consecutive single-letter tokens (e.g. `A t t` -> `Att`, leaving `subject to` untouched)
+    return re.sub(
+        r"\b([A-Za-z])(?:\s+(?=[A-Za-z]\b)){2,}[A-Za-z]\b",
+        lambda m: re.sub(r"\s+", "", m.group(0)),
+        inner,
+    )
+
+
 def collapse_spaces(latex: str) -> str:
-    """`A t t I D` -> `AttID`，但不碰 `\\in R` / `\\times C`。
+    """`A t t I D` -> `AttID`，但不碰 `\\in R` / `\\times C`，且保护 `\\text{...}` 内的多字母英文词间空格。
 
     UniMERNet 系（PP-FormulaNet 就是这一族）把每个字母当成独立 token 输出，
     解码时会插空格。直接送去 KaTeX 会渲染成 "A t t I D"（实测）。
-    只在**纯字母数字之间**删空格，命令名后面的空格是语法的一部分，必须留着。
+    只在数学模式纯字母数字之间删空格，保留命令名后空格与 \\text{subject to} 中的词间空格。
     """
-    parts, last = [], 0
-    for m in _CMD_RE.finditer(latex):
-        parts.append(("txt", latex[last:m.start()]))
-        parts.append(("cmd", m.group()))
-        last = m.end()
-    parts.append(("txt", latex[last:]))
-    out = []
-    for kind, val in parts:
-        if kind == "cmd":
-            out.append(val)
-        else:
-            out.append(re.sub(r"(?<=[A-Za-z0-9])\s+(?=[A-Za-z0-9])", "", val))
+    out: list[str] = []
+    i, n = 0, len(latex)
+    while i < n:
+        m = _CMD_RE.match(latex, i)
+        if m:
+            cmd = m.group()
+            out.append(cmd)
+            i = m.end()
+            # Protect brace group for text-like commands
+            if cmd in _TEXT_ENV_CMDS:
+                j = i
+                while j < n and latex[j] == " ":
+                    j += 1
+                if j < n and latex[j] == "{":
+                    out.append(latex[i:j])
+                    depth, k = 0, j
+                    while k < n:
+                        ch = latex[k]
+                        if ch == "{":
+                            depth += 1
+                        elif ch == "}":
+                            depth -= 1
+                            if depth == 0:
+                                inner = latex[j + 1:k]
+                                out.append("{" + _collapse_text_env_group(inner) + "}")
+                                i = k + 1
+                                break
+                        k += 1
+                    else:
+                        # Unclosed brace fallback
+                        out.append(latex[j:])
+                        i = n
+            continue
+        nxt = _CMD_RE.search(latex, i)
+        end = nxt.start() if nxt else n
+        seg = latex[i:end]
+        out.append(re.sub(r"(?<=[A-Za-z0-9])\s+(?=[A-Za-z0-9])", "", seg))
+        i = end
     return "".join(out).strip()
 
 

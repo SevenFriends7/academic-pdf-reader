@@ -488,7 +488,8 @@ export const UNICODE_MATH_TO_LATEX: Record<string, string> = {
   '⊎': '\\uplus', '∖': '\\setminus', '∧': '\\wedge', '∨': '\\vee',
   '⊕': '\\oplus', '⊖': '\\ominus', '⊗': '\\otimes', '⊘': '\\oslash', '⊙': '\\odot',
   '±': '\\pm', '∓': '\\mp', '×': '\\times', '÷': '\\div', '⋅': '\\cdot', '·': '\\cdot',
-  '∘': '\\circ', '∙': '\\bullet', '∗': '\\ast', '⋆': '\\star', '∝': '\\propto',
+  '∘': '\\circ', '◦': '\\circ', '∙': '\\bullet', '•': '\\bullet', '∗': '\\ast', '⋆': '\\star', '∝': '\\propto',
+  '†': '\\dagger', '‡': '\\ddagger',
   '∼': '\\sim', '≃': '\\simeq', '≅': '\\cong', '≈': '\\approx', '≡': '\\equiv',
   '≠': '\\neq', '≤': '\\leq', '⩽': '\\leqslant', '≥': '\\geq', '⩾': '\\geqslant',
   '≪': '\\ll', '≫': '\\gg', '≺': '\\prec', '≻': '\\succ', '≼': '\\preceq', '≽': '\\succeq',
@@ -673,7 +674,13 @@ export function decodeGlyphString(
   rawStr: string,
   roleOrFontName: FontRole | string,
   realFontNameArg?: string,
-  isBoldArg?: boolean
+  isBoldArg?: boolean,
+  options?: {
+    skipOmsAsciiPunct?: boolean;
+    skipOmsAll?: boolean;
+    skipOmxAsciiDelims?: boolean;
+    unskipOmsSlots?: number[];
+  }
 ): {
   text: string;
   latex: string;
@@ -766,6 +773,16 @@ export function decodeGlyphString(
     }
 
     // 3. OMX (`CMEX*`) tall delimiters, extenders, radicals, and big ops
+    // Guard against ToUnicode-remapped CMEX fonts where ASCII delimiters `( ) [ ] { } | / \` are ALREADY decoded Unicode characters
+    // rather than raw TeX OMX byte slots (e.g. `0x5B` = `\bigcup`, `0x5D` = `\biguplus`, `0x28` = `\{`, `0x29` = `\}`)!
+    if (isOmxFont && options?.skipOmxAsciiDelims && !wasPua && /^[()[\]{}|\/\\]$/.test(ch)) {
+      allDelimExt = false;
+      outText += ch;
+      outLatex += ch === '{' ? '\\{' : ch === '}' ? '\\}' : ch === '\\' ? '\\backslash' : ch;
+      isTallDelim = true;
+      hasMathSymbol = true;
+      continue;
+    }
     if (isOmxFont && OMX_SLOTS[cp]) {
       const entry = OMX_SLOTS[cp];
       if (entry.delimExt && !entry.uni) {
@@ -783,8 +800,12 @@ export function decodeGlyphString(
       continue;
     }
 
-    // 4. OMS (`CMSY*`) math symbols & `\mathcal{A..Z}`
-    if (isOmsFont) {
+    // 4. OMS (`CMSY*`) math symbols & `\mathcal{A..Z}` (guard against ToUnicode-remapped prose words)
+    const rawHasLowerProse = /[a-z]{3,}/.test(rawStr);
+    const skipOmsAll = Boolean(options?.skipOmsAll) || rawHasLowerProse;
+    const isForceUnskipped = Boolean(options?.unskipOmsSlots?.includes(cp));
+    const skipOmsPunct = Boolean(options?.skipOmsAsciiPunct) && cp >= 0x20 && cp <= 0x3f && !wasPua && !isForceUnskipped;
+    if (isOmsFont && !skipOmsAll) {
       if (cp >= 0x41 && cp <= 0x5a) {
         const letter = String.fromCharCode(cp);
         outText += letter;
@@ -793,7 +814,7 @@ export function decodeGlyphString(
         allDelimExt = false;
         continue;
       }
-      if (OMS_SLOTS[cp]) {
+      if (!skipOmsPunct && OMS_SLOTS[cp]) {
         const [uni, tex] = OMS_SLOTS[cp];
         outText += uni;
         outLatex += tex + (tex.startsWith('\\') ? ' ' : '');
@@ -911,7 +932,9 @@ export function decodeGlyphString(
       const tex = UNICODE_MATH_TO_LATEX[effChar];
       outText += effChar;
       outLatex += tex + (tex.startsWith('\\') ? ' ' : '');
-      hasMathSymbol = true;
+      if (effChar !== '•' && effChar !== '†' && effChar !== '‡') {
+        hasMathSymbol = true;
+      }
       allDelimExt = false;
       continue;
     }
@@ -920,7 +943,7 @@ export function decodeGlyphString(
     outText += effChar;
     if (isBold && role === 'math-italic' && /[A-Za-z]/.test(effChar)) {
       outLatex += `\\boldsymbol{${effChar}} `;
-    } else if (effChar === '%' || effChar === '#' || effChar === '&' || effChar === '_') {
+    } else if (effChar === '%' || effChar === '#' || effChar === '&' || effChar === '_' || effChar === '{' || effChar === '}') {
       outLatex += `\\${effChar}`;
     } else {
       outLatex += effChar;
@@ -957,19 +980,39 @@ export function decodePageGlyphs(
     return { glyphs: [], bodyFontSize: defaultBodySize, dominantBodyFont: '' };
   }
 
-  // First pass: estimate dominant body font & bodyFontSize weighted by printable character count
+  // First pass: estimate dominant body font, bodyFontSize, and per-font ToUnicode prose/symbol behavior
   const fontCharCounts = new Map<string, number>();
   const sizeHist = new Map<number, number>();
+  const proseRemappedFonts = new Set<string>();
+  const unicodeMathFonts = new Set<string>();
+  const rawCtrlMathFonts = new Set<string>();
+  const rawOmxByteFonts = new Set<string>();
 
   for (const it of items) {
-    const s = String(it?.str || '').trim();
+    const rawItemStr = String(it?.str || '');
+    const s = rawItemStr.trim();
+    const fk = String(it?.fontName || '');
+    if (/[a-z]{3,}|[\u4e00-\u9fff]{2,}/.test(s)) {
+      proseRemappedFonts.add(fk);
+    }
+    if (/[\u2190-\u2bff\u00b1\u00d7\u00f7\u02dc]/.test(rawItemStr)) {
+      unicodeMathFonts.add(fk);
+    }
+    if (/[\x00-\x1f\uf000-\uf03f]/.test(rawItemStr)) {
+      rawCtrlMathFonts.add(fk);
+    }
+    if (/[!"#$%&'*+,\-.0-9P-Zb-f]/.test(s)) {
+      const realFn = stripSubsetPrefix(fontNameResolver(fk) || fk);
+      if (classifyFontFamily(realFn).role === 'math-ext') {
+        rawOmxByteFonts.add(fk);
+      }
+    }
     if (s.length < 3 || !Array.isArray(it?.transform)) continue;
     const fs = Math.hypot(Number(it.transform[2]) || 0, Number(it.transform[3]) || 0) || Number(it.height) || 10;
     if (fs >= 6 && fs <= 18) {
       const bucket = Math.round(fs * 2) / 2;
       sizeHist.set(bucket, (sizeHist.get(bucket) || 0) + s.length);
     }
-    const fk = String(it.fontName || '');
     const real = stripSubsetPrefix(fontNameResolver(fk) || fk);
     if (/[A-Za-z]{3,}|[\u4e00-\u9fff]{2,}/.test(s)) {
       fontCharCounts.set(real, (fontCharCounts.get(real) || 0) + s.length);
@@ -1014,7 +1057,39 @@ export function decodePageGlyphs(
     const cleanReal = stripSubsetPrefix(realFontName);
     const rawStr = String(it?.str ?? '');
     const rawChars = Array.from(rawStr);
-    const { role, isItalic, isBold } = classifyFontFamily(realFontName);
+    const { role: rawRole, isItalic, isBold } = classifyFontFamily(realFontName);
+    const hasProseToUnicode = proseRemappedFonts.has(fontKey);
+    const hasUnicodeMathToUnicode = unicodeMathFonts.has(fontKey) && !rawCtrlMathFonts.has(fontKey);
+    const role: FontRole =
+      hasProseToUnicode && (rawRole === 'math-symbol' || rawRole === 'math-ext' || rawRole === 'math-italic')
+        ? 'body-serif'
+        : rawRole;
+    const rawItemW = Number(it?.width) || 0;
+    const isOmxUnicodeDelims =
+      role === 'math-ext' &&
+      !hasProseToUnicode &&
+      (hasUnicodeMathToUnicode || (!rawCtrlMathFonts.has(fontKey) && !rawOmxByteFonts.has(fontKey)));
+    const unskipOmsSlots: number[] = [];
+    if (role === 'math-symbol' && hasUnicodeMathToUnicode && !hasProseToUnicode) {
+      // Incomplete CMSY ToUnicode maps fall back to raw Type1 slots for `\simeq` (0x27 `'`, wide >= 0.45em)
+      // and zero-width `\not` (0x36 `'6'`, width <= 0.15em)
+      const nonSpaceChars = rawChars.filter((c) => c !== ' ').length || 1;
+      if (rawStr.includes("'") && rawItemW >= fontSize * 0.45 * nonSpaceChars * 0.65) {
+        unskipOmsSlots.push(0x27);
+      }
+      if (rawStr === '6' && rawItemW <= fontSize * 0.15) {
+        unskipOmsSlots.push(0x36);
+      }
+    }
+    const decodeOpts =
+      hasProseToUnicode || hasUnicodeMathToUnicode || isOmxUnicodeDelims || unskipOmsSlots.length > 0
+        ? {
+            skipOmsAll: hasProseToUnicode,
+            skipOmsAsciiPunct: hasUnicodeMathToUnicode,
+            skipOmxAsciiDelims: isOmxUnicodeDelims,
+            unskipOmsSlots: unskipOmsSlots.length > 0 ? unskipOmsSlots : undefined,
+          }
+        : undefined;
 
     // Multi-character delimiter unpacker:
     // In TeX/PDF output, compound delimiters like `])` or `))` may appear in a single show-text item in CMEX.
@@ -1030,16 +1105,18 @@ export function decodePageGlyphs(
       const sumWeights = weights.reduce((sum, w) => sum + w, 0) || 1;
       const itemTotalW = Math.max(0, Number(it?.width) || (rawChars.length * fontSize * 0.48));
       let curX = x;
+      let utf16Off = 0;
 
       for (let ci = 0; ci < rawChars.length; ci++) {
         const ch = rawChars[ci];
         const charW = itemTotalW * (weights[ci] / sumWeights);
-        const dec = decodeGlyphString(ch, role, realFontName, isBold);
+        const dec = decodeGlyphString(ch, role, realFontName, isBold, decodeOpts);
         const charAscent = dec.isTallDelim || dec.isBigOp ? Math.max(fontSize * 0.85, fontSize * 0.9) : fontSize * 0.82;
         const charDescent = dec.isTallDelim || dec.isBigOp ? Math.max(fontSize * 0.55, fontSize * 0.35) : fontSize * 0.24;
 
         glyphs.push({
           index: i,
+          spanOffset: utf16Off,
           rawStr: ch,
           text: dec.text,
           latex: dec.latex,
@@ -1066,6 +1143,7 @@ export function decodePageGlyphs(
           right: curX + charW,
         });
         curX += charW;
+        utf16Off += ch.length;
       }
       continue;
     }
@@ -1083,14 +1161,16 @@ export function decodePageGlyphs(
       const totalLen = rawStr.length || 1;
       const totalW = Math.max(0, Number(it?.width) || (totalLen * fontSize * 0.48));
       let curX = x;
+      let partOffset = 0;
 
       for (let pi = 0; pi < parts.length; pi++) {
         const pStr = parts[pi];
         const pW = totalW * (pStr.length / totalLen);
-        const dec = decodeGlyphString(pStr, role, realFontName, isBold);
+        const dec = decodeGlyphString(pStr, role, realFontName, isBold, decodeOpts);
         const isOp = pi === 1;
         glyphs.push({
           index: i,
+          spanOffset: partOffset,
           rawStr: pStr,
           text: dec.text,
           latex: isOp ? `\\${opWord.toLowerCase()}` : dec.latex,
@@ -1117,11 +1197,12 @@ export function decodePageGlyphs(
           right: curX + pW,
         });
         curX += pW;
+        partOffset += pStr.length;
       }
       continue;
     }
 
-    const decoded = decodeGlyphString(rawStr, role, realFontName, isBold);
+    const decoded = decodeGlyphString(rawStr, role, realFontName, isBold, decodeOpts);
 
     const isDedicatedMathRole =
       role === 'math-italic' ||
@@ -1140,13 +1221,25 @@ export function decodePageGlyphs(
       /^[A-Za-z](?:[0-9]|'[0-9]?)?$/.test(trimmed);
 
     const isMathFont = isDedicatedMathRole || isShortItalicVar;
+    const PROSE_MATH_OP_IGNORE_RE =
+      /^(?:sin|cos|tan|cot|sec|csc|log|ln|exp|lim|sup|inf|min|max|arg|det|dim|ker|deg|gcd|lcm|hom|mod|pr|tr|diag|rank|sign|sgn|span|var|cov|std|corr|prob|softmax|argmax|argmin|sigmoid|relu|gelu|tanh|sinh|cosh|iou|giou|diou|ciou|mse|mae|rmse|kl|ce|bce|conv|pool|concat|mlp|ffn|norm|avg|sum|prod|mean|grad|loss|cls|reg|obj|box|pos|neg|gt|dt|fp|fn|tp|tn)$/i;
+    const alphaWords = trimmed.match(/[A-Za-z]{2,}/g) || [];
+    const nonOpWords = alphaWords.filter((w) => !PROSE_MATH_OP_IGNORE_RE.test(w));
+    const isProseBodyRun =
+      !isMathFont &&
+      (nonOpWords.length >= 2 ||
+        (nonOpWords.length >= 1 && nonOpWords[0].length >= 3 && /\s/.test(trimmed) && trimmed.length >= 10) ||
+        /[\u4e00-\u9fff]{2,}/.test(trimmed));
+    const isPlainDimension = !isMathFont && /^\d[\d,.]*\s*[×x]\s*\d[\d,.]*$/.test(trimmed);
+
     const isMathToken =
-      isMathFont ||
-      decoded.hasMathSymbol ||
-      decoded.isBigOp ||
-      decoded.isTallDelim ||
-      decoded.isRadicalSign ||
-      /^[=+\-−×÷±∓≤≥≠≈≡∼∝∈∉⊂⊃⊆⊇∪∩⊕⊗⊥⊤∥∑∏∫√∂∇]+$/.test(trimmed);
+      !(isProseBodyRun || isPlainDimension) &&
+      (isMathFont ||
+        decoded.hasMathSymbol ||
+        decoded.isBigOp ||
+        decoded.isTallDelim ||
+        decoded.isRadicalSign ||
+        /^[=+\-−×÷±∓≤≥≠≈≡∼∝∈∉⊂⊃⊆⊇∪∩⊕⊗⊥⊤∥∑∏∫√∂∇]+$/.test(trimmed));
 
     const w = Math.max(0, Number(it?.width) || (trimmed.length * fontSize * 0.48));
     const h = Math.max(fontSize * 0.85, Number(it?.height) || fontSize);
@@ -1156,6 +1249,7 @@ export function decodePageGlyphs(
 
     glyphs.push({
       index: i,
+      spanOffset: 0,
       rawStr: String(it?.str ?? ''),
       text: decoded.text,
       latex: decoded.latex,

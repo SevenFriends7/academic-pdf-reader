@@ -468,13 +468,13 @@ export class PaperTranslator {
       if (!text) return false;
       if (this.isPureUntranslatableToken(text)) return false;
 
-      // 短文本（<=60 字符）或无从句结构的内容（标题、表头、标签）是合法的原样保留，不予清理
-      if (text.length <= 60 || !this.looksLikeClauseRun(text)) return false;
-
       const stripped = this.stripLatexForCounting(text);
       if (this.countCjk(stripped) > 0) return false;
+      // 曾被旧版误判"未调用翻译接口"而直接缓存原文的条目（包含 <60 字引导句与小标题）必须清除重翻
+      if (note.includes('未调用翻译接口')) return true;
       const enWords = (stripped.match(/[A-Za-z]{2,}/g) || []).length;
-      return note.includes('未调用翻译接口') || enWords >= 2;
+      // 仅清理确实是叙述性散文/从句却被存成纯英文的假译文；合法保留的纯表头/标题不予误删
+      return !this.looksNonProse(text) && (this.looksLikeClauseRun(text) || (/[.!?]\s*$/.test(text) && enWords >= 4));
     });
     stale.forEach(k => {
       if (data.translations) delete data.translations[k];
@@ -996,7 +996,7 @@ ${sentences.map((s, i) => `[${i + 1}] ${s}`).join('\n')}
             {
               model,
               fallbackModels: this.fallbackChain(),
-              systemInstruction: `你是世界顶尖学术期刊的专业文献翻译专家。只输出要求的那一句译文，不要输出解释、编号或引号。`,
+              systemInstruction: `你是世界顶尖学术期刊的专业文献翻译专家。只输出要求的那一句${target}译文，不要输出解释、编号或多余引号。${FORMULA_LATEX_RULE}`,
               turns: [
                 {
                   role: 'user',
@@ -1005,7 +1005,12 @@ ${sentences.map((s, i) => `[${i + 1}] ${s}`).join('\n')}
 ${fullParagraph}
 
 现在只翻译该段落中的第 ${i + 1} 句，输出${target}译文（只输出这一句，不要编号）：
-${sentences[i]}`
+${sentences[i]}
+
+【严格约束】
+1. ${FORMULA_LATEX_RULE}。
+2. 带连字符或含 -agnostic / -free / -invariant / -aware / -based 的专业术语，中文译名后必须用括号保留英文原词。
+3. 只输出第 ${i + 1} 句的中文译文，不要复制英文原文，不要漏掉任何限定词或数字。`
                 }
               ],
               temperature: 0.2,
@@ -1090,6 +1095,79 @@ ${sentences[i]}`
     return `术语必须保留英文原词，但译文里缺少：${missing.join('、')}。请在中文译法后用括号附上该英文术语`;
   }
 
+  /**
+   * 判定文本是否属于「作者人名、机构地址、邮箱、参考文献或子图标签」等无需硬要求中文占比的内容。
+   * 对此类内容，大模型原样保留或仅翻部分词属于正常行为，绝不能标为"疑似照搬原文 / 翻译失败"。
+   */
+  public isProperNounOrCitationLike(source: string): boolean {
+    const s = (source || '').trim();
+    if (!s) return false;
+    const plain = this.stripLatexForCounting(s).trim();
+    if (!plain) return true;
+
+    // 1. 邮箱、URL、DOI、ORCID
+    if (/\S+@\S+\.\S+/.test(plain) && (plain.match(/\b(?:the|is|are|was|were|we|our|this|that|which)\b/g) || []).length <= 1) {
+      return true;
+    }
+
+    // 2. 参考文献条目 (`[12] S. W. Oh, ... In ICCV, 2019.`)
+    if (
+      /^\[\d{1,3}\]\s+[A-Z]/.test(plain) &&
+      (/\b(?:19|20)\d{2}\b/.test(plain) ||
+        /\b(?:et\s+al|In\s+(?:CVPR|ICCV|ECCV|NeurIPS|ICML|ICLR|AAAI|ACL|EMNLP|IEEE|ACM)|arXiv|Proc(?:eedings)?|Journal|Trans(?:actions)?|pp\.|vol\.)\b/i.test(plain) ||
+        /[A-Z]\.\s*[A-Z]\.|[A-Z][a-z]+,\s*[A-Z]\./.test(plain))
+    ) {
+      return true;
+    }
+
+    const stopWords = (
+      plain.match(
+        /\b(?:the|a|an|is|are|was|were|be|been|being|we|our|this|that|these|those|which|with|for|from|into|over|under|between|can|could|will|would|should|may|might|have|has|had)\b/g
+      ) || []
+    ).length;
+
+    // 3. 机构 / 院系 / 实验室 / 城市国家行（不含完整叙述句结构）
+    const hasAffil =
+      /\b(?:Department|Dept\.?|School|College|Faculty|Institute|University|Laboratory|Lab|Center|Academy|Hospital|Research|Google|Meta|Adobe|Microsoft|Baidu|Tencent|Alibaba|Huawei|ByteDance|NVIDIA)\b/i.test(
+        plain
+      );
+    if (hasAffil && stopWords <= 2 && !/[.!?]\s*$/.test(plain)) {
+      return true;
+    }
+    if (
+      /^[A-Z][A-Za-z.\s-]+,\s*(?:China|USA|U\.S\.A\.|UK|Japan|Korea|Germany|France|Canada|Australia|Singapore|Malaysia|India|Switzerland|Netherlands|Italy|Spain|[A-Z]{2})(?:[\s,;]+[A-Z][A-Za-z.\s-]+,\s*(?:China|USA|UK|Malaysia|Singapore|Japan|Korea|[A-Z]{2}))*$/i.test(
+        plain
+      )
+    ) {
+      return true;
+    }
+
+    // 4. 作者人名名单 (`Zongxin Yang1,2, Yunchao Wei3,4`, `Seoung Wug Oh* Joon-Young Lee`, `Yuxi Li∗ Ning Xu∗`)
+    const words = plain.match(/[A-Za-z][A-Za-z'\-]*/g) || [];
+    const capWords = words.filter(w => /^[A-Z]/.test(w)).length;
+    const hasAuthorMarkers = /[*†‡∗]|\b[A-Z][a-z]+\d+(?:,\d+)*\b/.test(s);
+    if (
+      words.length >= 2 &&
+      stopWords <= 1 &&
+      !/[.!?]\s*$/.test(plain) &&
+      (hasAuthorMarkers || (capWords / Math.max(1, words.length) >= 0.75 && words.length <= 14))
+    ) {
+      return true;
+    }
+
+    // 5. 纯子图/数据集/模型标签 (`(a) YouTube-VOS (b) DAVIS 2017`)
+    if (
+      /^\([a-z0-9]\)\s+\S+/i.test(plain) &&
+      stopWords === 0 &&
+      words.length <= 12 &&
+      !/[.!?]\s*$/.test(plain)
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
   private checkTranslationSanity(source: string, out: string, targetLang: string): string | null {
     const o = (out || '').trim();
     if (!o) return '译文为空';
@@ -1098,6 +1176,9 @@ ${sentences[i]}`
     if (!targetLang.startsWith('zh')) return null;
     const sourceHasCjk = this.countCjk(source) > 0;
     if (sourceHasCjk) return null;
+
+    // 作者人名、机构地址、邮箱、参考文献、子图编号等专有名词允许原样保留
+    if (this.isProperNounOrCitationLike(source)) return null;
 
     // 太短的内容（公式、编号、纯缩写）不做语言判断，避免误报（先剥掉 ⟦M1⟧ / LaTeX 再计真实拉丁字母）
     const sPlain = this.stripLatexForCounting(source);
@@ -1589,8 +1670,9 @@ ${sentences.map((s, i) => `[${i + 1}] ${s}`).join('\n')}
 
   /**
    * 文档全文上下文：优先用 webview 提取并传入的完整文本；未传入时退回逐页文本拼接。
+   * 当论文超过 MAX 字符预算时，按「首页摘要引言 + 当前所在页 + 提问关键词/表格命中页 + 末尾结论」智能分配预算，避免盲目截断中后段内容。
    */
-  private buildWholePaperContext(fullText?: string): string {
+  private buildWholePaperContext(fullText?: string, focusPage?: number, question?: string): string {
     let text = String(fullText || '').trim();
     if (!text) {
       const pages: number[] = [];
@@ -1603,10 +1685,75 @@ ${sentences.map((s, i) => `[${i + 1}] ${s}`).join('\n')}
     }
     if (!text) return '';
     const MAX = 60000;
-    if (text.length > MAX) {
-      return `${text.slice(0, MAX)}\n\n（文档过长，已截断，后面部分未提供）`;
+    if (text.length <= MAX) return text;
+
+    // 尝试按【第 N 页】分段智能裁剪，保留头尾与当前页/命中页
+    const pageBlocks = text.split(/(?=【第\s*\d+\s*页】)/g).filter(b => b.trim());
+    if (pageBlocks.length >= 3) {
+      const parsed = pageBlocks.map((block, idx) => {
+        const m = /^【第\s*(\d+)\s*页】/.exec(block);
+        return { page: m ? Number(m[1]) : idx + 1, block };
+      });
+      const qWords = Array.from(
+        new Set(
+          String(question || '')
+            .toLowerCase()
+            .match(/[a-z0-9_]{3,}|[\u4e00-\u9fff]{2,}/g) || []
+        )
+      ).slice(0, 12);
+
+      const priority = new Map<number, number>();
+      parsed.forEach((p, idx) => {
+        let score = 0;
+        if (idx <= 1) score += 100; // 首页标题/摘要/引言
+        if (idx >= parsed.length - 2) score += 60; // 结论/附录页
+        if (focusPage && Math.abs(p.page - focusPage) <= 1) {
+          score += p.page === focusPage ? 120 : 80; // 用户当前阅读页及邻页
+        }
+        if (qWords.length > 0) {
+          const low = p.block.toLowerCase();
+          for (const w of qWords) {
+            if (low.includes(w)) score += 25;
+          }
+        }
+        if (/\|\s*---/.test(p.block) && /table|表|对比|消融|ablation|result/i.test(question || '')) {
+          score += 30;
+        }
+        priority.set(idx, score);
+      });
+
+      const budget = MAX - 1200;
+      let used = 0;
+      const chosen = new Set<number>();
+      const order = parsed.map((_p, idx) => idx).sort((a, b) => (priority.get(b)! - priority.get(a)!) || (a - b));
+      for (const idx of order) {
+        const len = parsed[idx].block.length;
+        if (used + len <= budget || chosen.size === 0) {
+          chosen.add(idx);
+          used += len + 2;
+        }
+      }
+
+      const chunks: string[] = [];
+      let lastIncluded = -1;
+      for (let i = 0; i < parsed.length; i++) {
+        if (!chosen.has(i)) continue;
+        if (lastIncluded >= 0 && i > lastIncluded + 1) {
+          chunks.push(`（已略去第 ${parsed[lastIncluded + 1].page}–${parsed[i - 1].page} 页以适应上下文长度）`);
+        }
+        chunks.push(parsed[i].block.slice(0, budget));
+        lastIncluded = i;
+      }
+      if (lastIncluded < parsed.length - 1) {
+        chunks.push(`（末尾第 ${parsed[lastIncluded + 1].page}–${parsed[parsed.length - 1].page} 页已略去）`);
+      }
+      const joined = chunks.join('\n\n').slice(0, MAX);
+      return joined;
     }
-    return text;
+
+    const headLen = Math.floor(MAX * 0.6);
+    const tailLen = MAX - headLen - 48;
+    return `${text.slice(0, headLen)}\n\n（文档过长，中段内容已截断以适应上下文长度；已保留首尾部分）\n\n${text.slice(text.length - tailLen)}`;
   }
 
   private buildAssistantPrompt(options: {
@@ -1695,7 +1842,7 @@ ${sentences.map((s, i) => `[${i + 1}] ${s}`).join('\n')}
     const answerStyle = this.normalizeAnswerStyle(options.answerStyle || cfg.get<string>('aiAnswerStyle', 'standard'));
 
     // 全文文档上下文：从最开始就完整喂入，避免每次提问都要重新检索上下文
-    const wholePaper = this.buildWholePaperContext(options.fullText || this.cachedWholePaperText);
+    const wholePaper = this.buildWholePaperContext(options.fullText || this.cachedWholePaperText, options.page, options.question);
     if (options.fullText && options.fullText.trim()) {
       this.cachedWholePaperText = options.fullText.trim();
     }

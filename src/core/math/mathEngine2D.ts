@@ -59,12 +59,24 @@ function formatAccentCommand(accentText: string): string {
   return '\\hat';
 }
 
+function repairKerningSplitOps(s: string): string {
+  return s
+    .replace(/\bsof\s+tmax\b/g, 'softmax')
+    .replace(/\barg\s+(max|min)\b/g, 'arg$1')
+    .replace(/\bCon\s+cat\b/g, 'Concat')
+    .replace(/\bLayer\s+Norm\b/g, 'LayerNorm')
+    .replace(/\bBatch\s+Norm\b/g, 'BatchNorm');
+}
+
 function glyphToBaseLatex(g: DecodedGlyphItem): string {
   const raw = g.latex || g.text || '';
-  const trimmed = raw.trim();
+  let trimmed = raw.trim();
   if (!trimmed || trimmed === '̸' || trimmed === '\u0338') return '';
   if (trimmed === '≠' || trimmed === '̸=' || trimmed === '̸ =' || trimmed === '\u0338=') return '\\neq';
+  if (trimmed === '{') return '\\{';
+  if (trimmed === '}') return '\\}';
   if (trimmed.startsWith('\\')) return trimmed;
+  trimmed = repairKerningSplitOps(trimmed);
   // Multi-letter upright operator word (e.g. `softmax`, `min`, `log`)
   if (/^[A-Za-z]{2,}$/.test(trimmed)) {
     if (LATEX_BUILTINS.has(trimmed)) return `\\${trimmed}`;
@@ -149,9 +161,14 @@ export function reconstructMath2D(
       if (!sameRow) continue;
       const joined = tail.map((t) => t.text).join('').trim();
       if (isEquationTagText(joined)) {
+        const isNumericTag = /^\(\s*[A-Z]?\s*\d{1,3}(?:\.\d{1,3})?[a-z]?\s*\)$/i.test(joined);
         const rest = glyphs.filter((g) => !tail.includes(g));
         const restMaxR = Math.max(...rest.map((g) => g.right));
-        if (tail[0].x - restMaxR >= 10 || (spanW > 110 && tail[0].x - restMaxR >= 5)) {
+        const gapToRest = tail[0].x - restMaxR;
+        const gapOk = isNumericTag
+          ? (gapToRest >= 10 || (spanW > 110 && gapToRest >= 5))
+          : (gapToRest >= Math.max(36, bodyFontSize * 3.5));
+        if (gapOk) {
           equationTag = joined.replace(/\s+/g, '');
           coreGlyphs = rest;
           break;
@@ -342,27 +359,51 @@ export function reconstructMath2D(
     const limitHalfSpan = Math.max(g.w * 1.15, bodyFontSize * 1.35);
 
     // In CMEX / math-ext font, big operators (e.g. `\sum`) have their PDF baseline shifted up near top;
-    // calculate calibrated reference baseline (approximating surrounding main equation baseline)
-    const refY = g.fontRole === 'math-ext' ? g.y - bodyFontSize * 0.95 : g.y;
+    // calibrate against neighboring full-sized baseline glyphs when present so stacked/inline limits align cleanly.
+    const refY =
+      g.fontRole === 'math-ext'
+        ? resolveOmxBaselineY(g, coreGlyphs, bodyFontSize, g.y - bodyFontSize * 0.95)
+        : g.y;
 
-    const upperGlyphs = coreGlyphs.filter(
-      (c) =>
-        c !== g &&
-        !consumedGlyphs.has(c) &&
-        Math.abs(c.x + c.w / 2 - opCenterX) <= limitHalfSpan &&
-        c.fontSize <= bodyFontSize * 0.88 &&
-        c.y >= refY + Math.max(3.0, bodyFontSize * 0.35) &&
-        c.y <= refY + bodyFontSize * 2.5
-    );
-    const lowerGlyphs = coreGlyphs.filter(
-      (c) =>
-        c !== g &&
-        !consumedGlyphs.has(c) &&
-        Math.abs(c.x + c.w / 2 - opCenterX) <= limitHalfSpan &&
-        c.fontSize <= bodyFontSize * 0.88 &&
-        c.y <= refY - Math.max(2.5, bodyFontSize * 0.25) &&
-        c.y >= refY - bodyFontSize * 2.5
-    );
+    const isUpperCand = (c: DecodedGlyphItem) =>
+      c !== g &&
+      !consumedGlyphs.has(c) &&
+      c.fontSize <= bodyFontSize * 0.88 &&
+      c.y >= refY + Math.max(2.6, bodyFontSize * 0.32) &&
+      c.y <= refY + bodyFontSize * 2.5;
+    const isLowerCand = (c: DecodedGlyphItem) =>
+      c !== g &&
+      !consumedGlyphs.has(c) &&
+      c.fontSize <= bodyFontSize * 0.88 &&
+      c.y <= refY - Math.max(2.2, bodyFontSize * 0.22) &&
+      c.y >= refY - bodyFontSize * 2.5;
+
+    const inSeedX = (c: DecodedGlyphItem) =>
+      Math.abs(c.x + c.w / 2 - opCenterX) <= limitHalfSpan ||
+      (c.x >= g.right - 2 && c.x <= g.right + bodyFontSize * 0.55);
+
+    const upperGlyphs = coreGlyphs.filter((c) => isUpperCand(c) && inSeedX(c));
+    const lowerGlyphs = coreGlyphs.filter((c) => isLowerCand(c) && inSeedX(c));
+
+    // Extend contiguous subscript/superscript characters cleanly rightward (e.g. `i=10` beside `\sum`)
+    const extendLimitChain = (arr: DecodedGlyphItem[], pred: (c: DecodedGlyphItem) => boolean) => {
+      if (arr.length === 0) return;
+      let changed = true;
+      while (changed) {
+        changed = false;
+        const maxR = Math.max(...arr.map((c) => c.right));
+        const avgY = arr.reduce((s, c) => s + c.y, 0) / arr.length;
+        for (const c of coreGlyphs) {
+          if (arr.includes(c) || !pred(c)) continue;
+          if (c.x >= maxR - 1.5 && c.x <= maxR + Math.max(3.0, bodyFontSize * 0.32) && Math.abs(c.y - avgY) <= bodyFontSize * 0.45) {
+            arr.push(c);
+            changed = true;
+          }
+        }
+      }
+    };
+    extendLimitChain(upperGlyphs, isUpperCand);
+    extendLimitChain(lowerGlyphs, isLowerCand);
 
     if (upperGlyphs.length > 0 || lowerGlyphs.length > 0) {
       consumedGlyphs.add(g);
@@ -641,10 +682,10 @@ export function reconstructMath2D(
     if (acc && tex) {
       tex = `${acc}{${tex}}`;
     }
-    // Normalize CMEX tall delimiter baseline to middle-axis so it doesn't look like a subscript/superscript!
+    // Normalize CMEX tall delimiter/big-op baseline to surrounding equation baseline so it never looks like a script or extra row!
     const normY =
-      g.fontRole === 'math-ext' && (g.isTallDelim || g.isBigOp)
-        ? (g.top + g.bottom) / 2 - bodyFontSize * 0.25
+      g.fontRole === 'math-ext' && (g.isTallDelim || g.isBigOp || g.isDelimiterExt)
+        ? resolveOmxBaselineY(g, coreGlyphs, bodyFontSize, (g.top + g.bottom) / 2 - bodyFontSize * 0.25)
         : g.y;
     nodes.push({
       kind: 'glyph',
@@ -704,23 +745,25 @@ export function reconstructMath2D(
     if (
       a.kind === 'glyph' &&
       a.glyph &&
-      /^[A-Za-z]$/.test(a.glyph.text.trim())
+      /^[A-Za-z]+$/.test(a.glyph.text.trim())
     ) {
       // Look ahead to collect a contiguous run of letter glyphs tightly kerned on the same baseline
       let runText = a.glyph.text.trim();
       let lastRight = a.right;
       let lastY = a.y;
+      let allNonItalic = a.glyph.fontRole !== 'math-italic';
       let k = ni + 1;
       while (k < nodes.length) {
         const next = nodes[k];
         if (
           next.kind === 'glyph' &&
           next.glyph &&
-          /^[A-Za-z]$/.test(next.glyph.text.trim()) &&
+          /^[A-Za-z]+$/.test(next.glyph.text.trim()) &&
           Math.abs(next.y - lastY) <= 1.2 &&
           next.x - lastRight <= bodyFontSize * 0.25
         ) {
           runText += next.glyph.text.trim();
+          if (next.glyph.fontRole === 'math-italic') allNonItalic = false;
           lastRight = next.right;
           lastY = next.y;
           k++;
@@ -729,15 +772,15 @@ export function reconstructMath2D(
         }
       }
 
-      if (runText.length >= 2) {
+      if (k > ni + 1 && runText.length >= 2) {
         const lower = runText.toLowerCase();
-        const isCond = /^(?:if|for|where|when|otherwise|with|as|and|or|then|since|s\.t\.?)$/.test(lower);
+        const isCond = allNonItalic && /^(?:if|for|where|when|otherwise|with|as|and|or|then|since|s\.t\.?)$/.test(lower);
         const isOp =
           MATH_OPERATOR_WORDS.has(runText) ||
           MATH_OPERATOR_WORDS.has(lower) ||
           LATEX_BUILTINS.has(runText) ||
           LATEX_BUILTINS.has(lower);
-        const isUpright = a.glyph.fontRole !== 'math-italic' && /^[A-Z0-9]+$/.test(runText);
+        const isUpright = allNonItalic && /^[A-Z0-9]+$/.test(runText);
 
         if (isCond || isOp || isUpright) {
           a.right = lastRight;
@@ -775,10 +818,11 @@ export function reconstructMath2D(
     const base = nodes[i];
     i++;
 
-    // Fallback for bare `√` without a vector overbar: wrap immediately adjacent tight token in `\sqrt{...}`
-    if (base.glyph?.isRadicalSign && base.latex === '\\sqrt' && i < nodes.length) {
-      const next = nodes[i];
-      if (next.x - base.right <= bodyFontSize * 0.85) {
+    // Fallback for bare `√` without a vector overbar: wrap immediately adjacent tight token in `\sqrt{...}`,
+    // or emit `\surd` if bare so KaTeX never crashes on `\sqrt \quad` or `\sqrt)`.
+    if (base.glyph?.isRadicalSign && base.latex === '\\sqrt') {
+      const next = i < nodes.length ? nodes[i] : undefined;
+      if (next && next.x - base.right <= bodyFontSize * 0.85 && next.latex.trim()) {
         if (prevTokenRight > 0) {
           const gap = base.x - prevTokenRight;
           if (gap >= bodyFontSize * 1.35) outTokens.push('\\qquad');
@@ -789,6 +833,7 @@ export function reconstructMath2D(
         i++;
         continue;
       }
+      base.latex = '\\surd';
     }
 
     // Collect contiguous superscript and/or subscript nodes immediately to the right of `base`
@@ -816,6 +861,8 @@ export function reconstructMath2D(
 
     if (canTakeScripts) {
       let lastScriptRight = base.right;
+      let lastScriptKind: 'sup' | 'sub' | null = null;
+      let subParenDepth = 0;
       while (i < nodes.length) {
         const cand = nodes[i];
         // Matrices / group nodes are independent operands, never subscripts or superscripts of a preceding token!
@@ -834,23 +881,53 @@ export function reconstructMath2D(
 
         const dy = cand.y - refY;
         const isSmaller = cand.fontSize <= base.fontSize * 0.88;
-        // For big operators (`\sum`, `\int`, `\prod`), full-sized glyphs to the right are the summand/integrand, never inline limits!
+        // For big operators (`\sum`, `\int`, `\prod`), full-sized operands (`>= 0.88 * bodyFontSize`) are the summand/integrand, never limits!
+        if (isBigOpNode && cand.fontSize >= bodyFontSize * 0.88) break;
         if (isBigOpNode && !isSmaller) break;
 
         // Closing delimiters or matrix groups only take smaller-font superscripts (like `^2`, `^\top`, `^{-1}`), not subscripts or regular words
-        const isClosingOrGroup = /^[)\]}]/.test(base.latex.trim()) || base.kind === 'group';
+        const isClosingOrGroup = /^(?:[)\]}]|\\}|\\rbrace|\\rbrack)/.test(base.latex.trim()) || base.kind === 'group';
         if (isClosingOrGroup && !isSmaller && cand.latex !== '\\top') break;
 
         const effectiveSubThresh = isSmaller ? Math.max(1.0, base.fontSize * 0.12) : subThresh;
         const isSup = !baseAlreadyHasSup && dy >= supThresh && (isSmaller || dy >= base.fontSize * 0.30);
         const isSub = !isClosingOrGroup && !baseAlreadyHasSub && dy <= -effectiveSubThresh && (isSmaller || dy <= -base.fontSize * 0.25);
 
+        // Nested sub-level script (e.g. `x^{(i)}` inside `\mathbb{E}_{q_\varphi(z|x^{(i)})}`, where `(i)` sits above sub-baseline
+        // yet well below `base`'s own superscript threshold, OR inside an open subscript parenthesis)
+        const isNestedSubSup =
+          !isSup &&
+          subNodes.length > 0 &&
+          !baseAlreadyHasSub &&
+          lastScriptKind === 'sub' &&
+          cand.fontSize < base.fontSize * 0.85 &&
+          (cand.fontSize <= base.fontSize * 0.62 || subParenDepth > 0) &&
+          cand.y < refY + supThresh;
+
+        const isNestedSupSub =
+          !isSub &&
+          supNodes.length > 0 &&
+          !baseAlreadyHasSup &&
+          lastScriptKind === 'sup' &&
+          cand.fontSize <= base.fontSize * 0.62 &&
+          cand.y > refY - effectiveSubThresh;
+
         if (isSup) {
           supNodes.push(cand);
+          lastScriptKind = 'sup';
           lastScriptRight = Math.max(lastScriptRight, cand.right);
           i++;
-        } else if (isSub) {
+        } else if (isSub || isNestedSubSup) {
           subNodes.push(cand);
+          lastScriptKind = 'sub';
+          const cTrim = cand.latex.trim();
+          if (cTrim === '(' || cTrim === '[') subParenDepth++;
+          else if ((cTrim === ')' || cTrim === ']') && subParenDepth > 0) subParenDepth--;
+          lastScriptRight = Math.max(lastScriptRight, cand.right);
+          i++;
+        } else if (isNestedSupSub) {
+          supNodes.push(cand);
+          lastScriptKind = 'sup';
           lastScriptRight = Math.max(lastScriptRight, cand.right);
           i++;
         } else {
@@ -859,13 +936,46 @@ export function reconstructMath2D(
       }
     }
 
+    const renderScriptNodes = (scriptNodes: MathNode[]): string => {
+      if (scriptNodes.length === 0) return '';
+      if (scriptNodes.length === 1) return scriptNodes[0].latex.trim();
+      const parts: string[] = [];
+      let gi = 0;
+      while (gi < scriptNodes.length) {
+        const cur = scriptNodes[gi];
+        if (depth < 5 && cur.kind === 'glyph' && cur.glyph) {
+          const chunk: MathNode[] = [cur];
+          while (gi + chunk.length < scriptNodes.length) {
+            const nxt = scriptNodes[gi + chunk.length];
+            if (nxt.kind === 'glyph' && nxt.glyph) chunk.push(nxt);
+            else break;
+          }
+          if (chunk.length >= 2) {
+            const subFs = Math.max(5, Math.min(base.fontSize * 0.85, Math.max(...chunk.map((c) => c.fontSize))));
+            const rec = reconstructMath2D(
+              chunk.map((c) => c.glyph!),
+              localBars,
+              subFs,
+              depth + 1
+            ).latex;
+            if (rec) parts.push(rec);
+            gi += chunk.length;
+            continue;
+          }
+        }
+        if (cur.latex.trim()) parts.push(cur.latex.trim());
+        gi++;
+      }
+      return parts.join(' ').replace(/\s+/g, ' ').trim();
+    };
+
     let token = base.latex;
     if (subNodes.length > 0) {
-      const subTex = subNodes.map((n) => n.latex).join(' ').trim();
+      const subTex = renderScriptNodes(subNodes);
       if (subTex) token += `_{${subTex}}`;
     }
     if (supNodes.length > 0) {
-      const supTex = supNodes.map((n) => n.latex).join(' ').trim();
+      const supTex = renderScriptNodes(supNodes);
       if (supTex) {
         token += supTex === '^\\prime' ? '^\\prime' : `^{${supTex.replace(/^\^\\prime$/, '\\prime')}}`;
       }
@@ -896,20 +1006,7 @@ export function reconstructMath2D(
     .trim();
 
   // Sanitize characters that crash KaTeX parser (unescaped $, %, #, empty operators, multi-piece bracket symbols)
-  finalLatex = finalLatex
-    .replace(/(?<!\\)\$/g, '\\$')
-    .replace(/(?<!\\)#/g, '\\#')
-    .replace(/(?<!\\)%/g, '\\%')
-    .replace(/\\operatorname\{\s*\}/g, '')
-    .replace(/[]/g, '(')
-    .replace(/[]/g, ')')
-    .replace(/[]/g, '[')
-    .replace(/[]/g, ']')
-    .replace(/[]/g, '\\{')
-    .replace(/[]/g, '\\}');
-
-  // Balance unmatched `\left` / braces if needed so KaTeX never throws syntax errors
-  finalLatex = balanceBracesForKatex(finalLatex);
+  finalLatex = sanitizeMathLatex(finalLatex);
 
   // Wrap English predicate/text clauses like `if ...`, `for ...`, `is positive`, `is negative.`, `otherwise` in \text{...}
   finalLatex = finalLatex
@@ -930,6 +1027,61 @@ export function reconstructMath2D(
     .replace(/(?<!\\text\{\s*)\b(otherwise\b\.?)/gi, '\\text{$1}');
 
   return { latex: finalLatex, equationTag };
+}
+
+/**
+ * Sanitize and balance a LaTeX math string so KaTeX never crashes on raw Unicode symbols,
+ * bare `\sqrt`, kerning-split operator words, empty scripts, or unbalanced `{` / `}` / `\left` / `\right`.
+ */
+export function sanitizeMathLatex(tex: string): string {
+  let out = String(tex || '');
+  if (!out.trim()) return '';
+  out = out
+    .replace(/(?<!\\)\$/g, '\\$')
+    .replace(/(?<!\\)#/g, '\\#')
+    .replace(/(?<!\\)%/g, '\\%')
+    .replace(/\\operatorname\{\s*\}/g, '')
+    .replace(/\\mathrm\{\s*\}/g, '')
+    .replace(/[]/g, '(')
+    .replace(/[]/g, ')')
+    .replace(/[]/g, '[')
+    .replace(/[]/g, ']')
+    .replace(/[]/g, '\\{')
+    .replace(/[]/g, '\\}')
+    .replace(/◦/g, ' \\circ ')
+    .replace(/•/g, ' \\bullet ')
+    .replace(/†/g, ' \\dagger ')
+    .replace(/‡/g, ' \\ddagger ')
+    .replace(/∗/g, ' \\ast ')
+    .replace(/´/g, '^\\prime')
+    .replace(/−/g, '-')
+    .replace(/\bsof\s+tmax\b/g, '\\operatorname{softmax}')
+    .replace(/\\mathrm\{sof\}\s*\\mathrm\{tmax\}/g, '\\operatorname{softmax}')
+    .replace(/\barg\s+(max|min)\b/g, '\\arg\\$1')
+    .replace(/\bCon\s+cat\b/g, '\\operatorname{Concat}')
+    // Prevent `\sqrt \quad` or `\sqrt)` crashes
+    .replace(/\\sqrt(?=\s*(?:$|\\quad|\\qquad|[),\]}]))/g, '\\surd')
+    // Remove empty superscripts/subscripts like `^{}` / `_{}`
+    .replace(/[\^_]\{\s*\}/g, '');
+
+  out = balanceBracesForKatex(out);
+
+  // Balance `\left` / `\right` counts conservatively
+  const lefts = (out.match(/\\left(?![a-zA-Z])/g) || []).length;
+  const rights = (out.match(/\\right(?![a-zA-Z])/g) || []).length;
+  if (lefts > rights) {
+    out += ' \\right.'.repeat(lefts - rights);
+  } else if (rights > lefts) {
+    let extra = rights - lefts;
+    out = out.replace(/\\right(?:\.|\\[{}[\]|]|[^\s])/g, (m) => {
+      if (extra > 0) {
+        extra--;
+        return '';
+      }
+      return m;
+    });
+  }
+  return out.replace(/\s+/g, ' ').trim();
 }
 
 function balanceBracesForKatex(tex: string): string {
@@ -965,6 +1117,55 @@ function median(vals: number[]): number {
 }
 
 /**
+ * Resolve true equation baseline Y for downward-hanging TeX OMX glyphs (`CMEX` `\sum`, `[`, `(`, etc.)
+ * by clustering normal full-sized baseline glyphs in the local region and snapping onto the dominant row.
+ */
+function resolveOmxBaselineY(
+  g: DecodedGlyphItem,
+  allGlyphs: DecodedGlyphItem[],
+  bodyFontSize: number,
+  fallbackY: number
+): number {
+  const sameLineTol = g.fontSize > bodyFontSize * 1.3 ? bodyFontSize * 0.6 : bodyFontSize * 0.35;
+  const cands = allGlyphs.filter(
+    (c) =>
+      c !== g &&
+      !c.isAccent &&
+      c.fontRole !== 'math-ext' &&
+      c.fontSize >= bodyFontSize * 0.82 &&
+      (Math.abs(c.y - g.y) <= sameLineTol ||
+        (g.y > c.y && g.y - c.y <= bodyFontSize * 1.45))
+  );
+  if (cands.length === 0) return fallbackY;
+
+  const clusters: Array<{ y: number; count: number; minXDist: number }> = [];
+  for (const c of cands) {
+    const xDist = Math.max(0, c.x - g.right, g.x - c.right);
+    let cl = clusters.find((k) => Math.abs(k.y - c.y) <= Math.max(2.2, bodyFontSize * 0.22));
+    if (!cl) {
+      cl = { y: c.y, count: 0, minXDist: xDist };
+      clusters.push(cl);
+    }
+    cl.count++;
+    if (xDist < cl.minXDist) cl.minXDist = xDist;
+  }
+
+  // Prefer multi-glyph baseline rows (so isolated fraction numerators like `1` next to `\sum` never win)
+  const multi = clusters.filter((k) => k.count >= 2);
+  const pool = multi.length > 0 ? multi : clusters;
+
+  const onSame = pool.find((k) => Math.abs(k.y - g.y) <= sameLineTol);
+  if (onSame) return onSame.y;
+
+  pool.sort(
+    (a, b) =>
+      Math.abs(g.y - bodyFontSize * 0.85 - a.y) + a.minXDist * 0.05 -
+      (Math.abs(g.y - bodyFontSize * 0.85 - b.y) + b.minXDist * 0.05)
+  );
+  return pool[0]?.y ?? fallbackY;
+}
+
+/**
  * Partition multi-line equation glyphs into independent horizontal rows WITHOUT splitting
  * across fraction bars (`\frac`) or big-operator stacked limits (`\sum_{...}^{...}`).
  */
@@ -975,33 +1176,134 @@ function splitIntoIndependentMathRows(
 ): Array<{ glyphs: DecodedGlyphItem[]; bars: VectorHLine[] }> {
   if (glyphs.length < 2) return [{ glyphs, bars }];
 
-  // Compute protected vertical intervals `[yLow, yHigh]` for every fraction bar & big operator
+  const effYMap = new Map<DecodedGlyphItem, number>();
+  for (const g of glyphs) {
+    const isOmxTall = g.fontRole === 'math-ext' && (g.isBigOp || g.isTallDelim || g.isDelimiterExt);
+    const ey = isOmxTall ? resolveOmxBaselineY(g, glyphs, bodyFontSize, g.y - bodyFontSize * 0.85) : g.y;
+    effYMap.set(g, ey);
+  }
+  const getSplitY = (g: DecodedGlyphItem) => effYMap.get(g) ?? g.y;
+
+  // Two-pass row partitioning: establish main equation baselines from full-sized non-stacked glyphs first,
+  // then attach superscripts/subscripts/limits/fraction children without cross-row 1D y-bleeding!
+  const isStackedFracChild = (g: DecodedGlyphItem) =>
+    bars.some(
+      (b) =>
+        g.x + g.w * 0.5 >= b.x1 - 2 &&
+        g.x + g.w * 0.5 <= b.x2 + 2 &&
+        Math.abs(g.y - b.y) >= 1.5 &&
+        Math.abs(g.y - b.y) <= bodyFontSize * 1.35
+    );
+  const anchors = glyphs
+    .filter(
+      (g) =>
+        g.fontSize >= bodyFontSize * 0.82 &&
+        !g.isAccent &&
+        !(g.fontRole === 'math-ext' && (g.isBigOp || g.isTallDelim || g.isDelimiterExt)) &&
+        !isStackedFracChild(g)
+    )
+    .sort((a, b) => getSplitY(b) - getSplitY(a));
+
+  const anchorGroups: Array<{ anchorY: number; glyphs: DecodedGlyphItem[]; bars: VectorHLine[] }> = [];
+  for (const a of anchors) {
+    const ay = getSplitY(a);
+    let grp = anchorGroups.find((r) => Math.abs(r.anchorY - ay) <= Math.max(bodyFontSize * 0.55, 5.5));
+    if (!grp) {
+      grp = { anchorY: ay, glyphs: [], bars: [] };
+      anchorGroups.push(grp);
+    }
+    grp.glyphs.push(a);
+    grp.anchorY = grp.glyphs.reduce((s, k) => s + getSplitY(k), 0) / grp.glyphs.length;
+  }
+
+  // Keep only non-trivial rows when multiple rows exist
+  const validRows = anchorGroups.filter((r) => r.glyphs.length >= 2);
+  if (validRows.length >= 2) {
+    const outRows = validRows.map((r) => ({ anchorY: r.anchorY, glyphs: [] as DecodedGlyphItem[], bars: [] as VectorHLine[] }));
+    const barRow = new Map<VectorHLine, number>();
+    for (const b of bars) {
+      let best = 0;
+      let bestDist = Infinity;
+      for (let ri = 0; ri < outRows.length; ri++) {
+        const d = Math.abs(b.y - bodyFontSize * 0.25 - outRows[ri].anchorY);
+        if (d < bestDist) { bestDist = d; best = ri; }
+      }
+      barRow.set(b, best);
+      outRows[best].bars.push(b);
+    }
+    const bigOpRow = new Map<DecodedGlyphItem, number>();
+    for (const g of glyphs) {
+      if (!g.isBigOp) continue;
+      const gy = getSplitY(g);
+      let best = 0;
+      let bestDist = Infinity;
+      for (let ri = 0; ri < outRows.length; ri++) {
+        const d = Math.abs(gy - outRows[ri].anchorY);
+        if (d < bestDist) { bestDist = d; best = ri; }
+      }
+      bigOpRow.set(g, best);
+    }
+
+    for (const g of glyphs) {
+      const gx = g.x + g.w * 0.5;
+      let assigned = -1;
+      // 1. Owned by a fraction bar
+      for (const b of bars) {
+        if (gx >= b.x1 - 3 && gx <= b.x2 + 3 && Math.abs(g.y - b.y) <= bodyFontSize * 1.45) {
+          assigned = barRow.get(b) ?? -1;
+          break;
+        }
+      }
+      // 2. Stacked limit of a big operator
+      if (assigned < 0 && g.fontSize <= bodyFontSize * 0.88) {
+        for (const [op, ri] of bigOpRow.entries()) {
+          const halfSpan = Math.max(op.w * 1.15, bodyFontSize * 1.35);
+          if (Math.abs(gx - (op.x + op.w * 0.5)) <= halfSpan && Math.abs(g.y - getSplitY(op)) <= bodyFontSize * 1.65) {
+            assigned = ri;
+            break;
+          }
+        }
+      }
+      // 3. Nearest main equation baseline
+      if (assigned < 0) {
+        const gy = getSplitY(g);
+        let bestDist = Infinity;
+        for (let ri = 0; ri < outRows.length; ri++) {
+          const d = Math.abs(gy - outRows[ri].anchorY);
+          if (d < bestDist) { bestDist = d; assigned = ri; }
+        }
+      }
+      outRows[Math.max(0, assigned)].glyphs.push(g);
+    }
+    return outRows.filter((r) => r.glyphs.length > 0).map((r) => ({ glyphs: r.glyphs, bars: r.bars }));
+  }
+
+  // Fallback for equations without distinct multi-glyph baseline rows (e.g. single stacked fraction)
   const protectedBands: Array<[number, number]> = [];
   for (const b of bars) {
     protectedBands.push([b.y - bodyFontSize * 1.45, b.y + bodyFontSize * 1.45]);
   }
   for (const g of glyphs) {
+    const ey = getSplitY(g);
     if (g.isBigOp || g.isTallDelim) {
-      protectedBands.push([g.bottom - bodyFontSize * 0.9, g.top + bodyFontSize * 0.9]);
+      protectedBands.push([Math.min(g.bottom, ey - bodyFontSize * 0.5) - bodyFontSize * 0.9, Math.max(g.top, ey + bodyFontSize * 0.5) + bodyFontSize * 0.9]);
     }
   }
 
-  // Sort glyphs top-to-bottom by baseline y
-  const sorted = glyphs.slice().sort((a, b) => b.y - a.y);
+  const sorted = glyphs.slice().sort((a, b) => getSplitY(b) - getSplitY(a));
   const rows: Array<{ minY: number; maxY: number; glyphs: DecodedGlyphItem[] }> = [];
 
   for (const g of sorted) {
+    const gy = getSplitY(g);
     if (rows.length === 0) {
-      rows.push({ minY: g.y, maxY: g.y, glyphs: [g] });
+      rows.push({ minY: gy, maxY: gy, glyphs: [g] });
       continue;
     }
     const cur = rows[rows.length - 1];
-    const gap = cur.minY - g.y;
-    const midY = (cur.minY + g.y) / 2;
+    const gap = cur.minY - gy;
+    const midY = (cur.minY + gy) / 2;
     const inProtected = protectedBands.some(([lo, hi]) => midY >= lo && midY <= hi);
 
-    // If g is a main-line formula character (fontSize >= bodyFontSize * 0.88) and gap is significant,
-    // or if g overlaps with an existing glyph in cur horizontally, it starts a new row (provided it's not protected by a fraction bar or bigop limit!)
     const overlapsX = cur.glyphs.some((cg) => Math.abs(cg.x - g.x) < 4);
     const isNewMainRow =
       !inProtected &&
@@ -1010,10 +1312,10 @@ function splitIntoIndependentMathRows(
 
     if (!isNewMainRow && (gap <= bodyFontSize * 1.15 || inProtected)) {
       cur.glyphs.push(g);
-      cur.minY = Math.min(cur.minY, g.y);
-      cur.maxY = Math.max(cur.maxY, g.y);
+      cur.minY = Math.min(cur.minY, gy);
+      cur.maxY = Math.max(cur.maxY, gy);
     } else {
-      rows.push({ minY: g.y, maxY: g.y, glyphs: [g] });
+      rows.push({ minY: gy, maxY: gy, glyphs: [g] });
     }
   }
 
@@ -1114,23 +1416,34 @@ export function evaluateDisplayFormulaLine(
     })
     .replace(/\b([A-Za-z][A-Za-z0-9]{1,15})\s*(?=\()/g, (full, ident) => (STOP_RE.test(ident) ? full : ' '));
 
+  const MATH_CONJ_WORDS = /^(?:where|if|for|with|and|or|when|while|such|that|given|otherwise|then)$/i;
   const words = normalizedForWords.match(/[A-Za-z]{2,}/g) || [];
   let proseWords = 0;
   let commonStopWords = 0;
+  let mathConjWords = 0;
+  let nonStopProseWords = 0;
   for (const w of words) {
     if (MATH_OPERATOR_WORDS.has(w) || MATH_OPERATOR_WORDS.has(w.toLowerCase())) continue;
     if (COMMON_MATH_ABBREVIATIONS.has(w.toLowerCase())) continue;
     if (STOP_RE.test(w)) {
       commonStopWords++;
       proseWords++;
+      if (MATH_CONJ_WORDS.test(w)) mathConjWords++;
+      else nonStopProseWords++;
     } else if (w.length >= 3) {
       proseWords++;
+      nonStopProseWords++;
     }
   }
   const cjkChars = (textWithoutTag.match(/[\u4e00-\u9fff]/g) || []).length;
 
+  // Signal 2 & 3 computed early so multi-clause equation lines like `where z = g(...) and \epsilon ~ p(\epsilon) (6)` aren't falsely discarded
+  const earlyHasRelOrOp = /[=+\-−×÷±∓≤≥≠≈≡∼∝∈∉⊂⊃⊆⊇∪∩⊕⊗⊥⊤∥∑∏∫√∂∇→←⇒⇔]/.test(textWithoutTag);
+  const onlyMathConj = nonStopProseWords === 0 && commonStopWords === mathConjWords && commonStopWords <= 3 && earlyHasRelOrOp;
+  const isTaggedMathClause = hasEquationTag && onlyMathConj;
+
   // Prose clauses like "Specifically, the loss is defined as:" or "where x denotes..." MUST stay body prose!
-  if (commonStopWords >= 2 || proseWords >= 4 || cjkChars >= 3) {
+  if (!isTaggedMathClause && (commonStopWords >= 2 || proseWords >= 4 || nonStopProseWords >= 3 || cjkChars >= 3)) {
     return { isDisplayMath: false, hasEquationTag: false, score: 0 };
   }
   if (/:\s*$/.test(textWithoutTag) && proseWords >= 1) {
@@ -1141,6 +1454,42 @@ export function evaluateDisplayFormulaLine(
   const has2DStructure =
     lineBars.length > 0 ||
     visible.some((g) => g.isBigOp || g.isTallDelim || g.isRadicalSign);
+
+  const compactNoTag = textWithoutTag.replace(/\s+/g, '');
+  const hasStrongRelation = /[=<>≤≥≠≈≡∼∝∈∉⊂⊃⊆⊇→←⇒⇔↦]/.test(textWithoutTag);
+  const numTokens = textWithoutTag.match(/\b\d+(?:\.\d+)?%?\b/g) || [];
+  const hasMathScriptSize = visible.some((g) => g.fontSize <= bodyFontSize * 0.82 && /[A-Za-z0-9]/.test(g.text));
+
+  if (!hasEquationTag && !has2DStructure) {
+    // Reject single isolated symbols/abbreviations like `+`, `⊗`, `LN`
+    if (compactNoTag.length <= 2 && !/[=]/.test(compactNoTag)) {
+      return { isDisplayMath: false, hasEquationTag: false, score: 0 };
+    }
+    // Reject coordinate axis ticks / table numeric rows (`0.00 10 20 ... 100 Percentile`, `Ours (+YV) 79.2 84.3`)
+    if (!hasStrongRelation && numTokens.length >= 4) {
+      return { isDisplayMath: false, hasEquationTag: false, score: 0 };
+    }
+    if (
+      !hasStrongRelation &&
+      (/\b\[\d{1,3}\]\b|\[\d{1,3}\]/.test(textWithoutTag) ||
+        ((textWithoutTag.match(/\b\d+\.\d+\b/g) || []).length >= 2 && /[A-Za-z]{3,}/.test(textWithoutTag)))
+    ) {
+      return { isDisplayMath: false, hasEquationTag: false, score: 0 };
+    }
+    // Reject garbled non-math diagram symbol runs (`!"#$ &'#Skip-connections`) & diagram hyphenated English words (`N-object`, `Skip-connections`)
+    if (!hasStrongRelation && (/[!#$&']{2,}/.test(textWithoutTag) || /\b[A-Za-z]+-[a-z]{3,}\b/.test(textWithoutTag))) {
+      return { isDisplayMath: false, hasEquationTag: false, score: 0 };
+    }
+    // Reject diagram uppercase/English word clusters without relations, scripts, or math symbols (`ID Embedding LN`, `DecoderQueryembedding`)
+    if (
+      !hasStrongRelation &&
+      !hasMathScriptSize &&
+      proseWords >= 1 &&
+      !visible.some((g) => g.isBigOp || g.isRadicalSign || g.fontRole === 'math-symbol' || g.fontRole === 'math-bb')
+    ) {
+      return { isDisplayMath: false, hasEquationTag: false, score: 0 };
+    }
+  }
 
   // Signal 3: Math glyph width ratio & relational/operator symbols
   let totalW = 0;
@@ -1162,6 +1511,7 @@ export function evaluateDisplayFormulaLine(
 
   let score = 0;
   if (hasEquationTag && commonStopWords === 0 && (hasRelationalOrOp || mathRatio >= 0.20)) score += 3.4;
+  else if (hasEquationTag && onlyMathConj) score += 3.2;
   else if (hasEquationTag && (hasRelationalOrOp || mathRatio >= 0.30)) score += 2.6;
   if (has2DStructure) score += 2.2;
   if (mathRatio >= 0.58) score += 1.8;
@@ -1171,7 +1521,7 @@ export function evaluateDisplayFormulaLine(
     score += 1.8;
   }
   if (isIndentedOrCentered) score += 0.9;
-  if (proseWords >= 2) score -= 2.2;
+  if (proseWords >= 2 && !isTaggedMathClause) score -= 2.2;
   if (/\.\s*$/.test(textWithoutTag) && proseWords >= 1 && !hasEquationTag) score -= 1.8;
 
   return {
@@ -1315,12 +1665,43 @@ export function textMathToLatex(raw: string): string {
 export function findInlineMathSubstrings(text: string): Array<{ start: number; end: number; raw: string; latex: string }> {
   if (!text) return [];
   const results: Array<{ start: number; end: number; raw: string; latex: string }> = [];
+  const isMathOpOrAbbrev = (w: string): boolean =>
+    MATH_OPERATOR_WORDS.has(w) ||
+    MATH_OPERATOR_WORDS.has(w.toLowerCase()) ||
+    COMMON_MATH_ABBREVIATIONS.has(w.toLowerCase());
+
   INLINE_UNICODE_MATH_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = INLINE_UNICODE_MATH_RE.exec(text)) !== null) {
-    const raw = m[0];
+    let raw = m[0];
+    let wasTruncated = false;
+
+    // Prevent relation pattern (`x ≤ 10 pixels and exhibit...`) from swallowing subsequent English prose words
+    const spaceWordRe = /\s+([a-z]{3,})\b/g;
+    let wm: RegExpExecArray | null;
+    while ((wm = spaceWordRe.exec(raw)) !== null) {
+      if (!isMathOpOrAbbrev(wm[1])) {
+        const cutPos = wm.index;
+        raw = raw.slice(0, cutPos).replace(/[\s,;:]+$/g, '');
+        wasTruncated = true;
+        break;
+      }
+    }
+
+    if (wasTruncated) {
+      // Advance regex cursor only to end of truncated slice so a second inline math expression later on the line is still found
+      INLINE_UNICODE_MATH_RE.lastIndex = Math.max(m.index + 1, m.index + raw.length);
+    }
+
+    if (!raw) continue;
     // Skip ordinary hyphenated English words or snake_case file/code identifiers like `point_supervision`
     if (/^[A-Za-z]{3,}_[A-Za-z]{3,}$/.test(raw)) continue;
+    // Reject dangling binary relation with no operand (`x ≤`) or leftover multi-word English prose
+    if (/[∈∉⊂⊃⊆⊇≤⩽≥⩾≠≈≡∼∝→↦⇒⇔=]\s*$/.test(raw)) continue;
+    if (!/[A-Za-z0-9α-ωΑ-Ωℝℂℕℤ𝔼ℙ)]$/.test(raw)) continue;
+    const rawProseWords = (raw.match(/\b[a-z]{3,}\b/g) || []).filter((w) => !isMathOpOrAbbrev(w));
+    if (rawProseWords.length >= 2) continue;
+
     const latex = textMathToLatex(raw);
     if (latex) {
       results.push({
@@ -1332,6 +1713,33 @@ export function findInlineMathSubstrings(text: string): Array<{ start: number; e
     }
   }
   return results;
+}
+
+const REGISTRY_PROSE_STOP_RE =
+  /^(?:the|and|for|with|that|this|from|where|which|when|into|over|under|between|such|have|has|had|are|was|were|been|can|will|may|our|their|these|those|each|both|using|based|given|is|be|of|in|to|by|on|as|at|or|if|we|it|an)$/i;
+
+function isLeakedProseMathSegment(rawText: string): boolean {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return false;
+  const cjkChars = (trimmed.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (cjkChars >= 2) return true;
+  const words = trimmed.match(/[A-Za-z]{2,}/g) || [];
+  if (words.length < 2) return false;
+  let stopWords = 0;
+  let nonOpWords = 0;
+  for (const w of words) {
+    if (REGISTRY_PROSE_STOP_RE.test(w)) {
+      stopWords++;
+      nonOpWords++;
+    } else if (
+      !MATH_OPERATOR_WORDS.has(w) &&
+      !MATH_OPERATOR_WORDS.has(w.toLowerCase()) &&
+      !COMMON_MATH_ABBREVIATIONS.has(w.toLowerCase())
+    ) {
+      nonOpWords++;
+    }
+  }
+  return nonOpWords >= 3 || (stopWords >= 2 && trimmed.length >= 16);
 }
 
 /**
@@ -1357,6 +1765,50 @@ export function buildInlineMathRegistry<TSpan>(
   let cleanCursor = 0;
   let tokenSeq = 0;
 
+  const appendBodySegment = (segText: string, segStartIdx: number) => {
+    const inlineMatches = findInlineMathSubstrings(segText);
+    if (inlineMatches.length === 0) {
+      translationText += segText;
+      return;
+    }
+    let localPos = 0;
+    for (const im of inlineMatches) {
+      if (im.start > localPos) {
+        translationText += segText.slice(localPos, im.start);
+      }
+      const cleanInlineLatex = sanitizeMathLatex(im.latex);
+      if (!cleanInlineLatex) {
+        translationText += im.raw;
+        localPos = im.end;
+        continue;
+      }
+      tokenSeq++;
+      const id = `M${tokenSeq}`;
+      const placeholder = `⟦${id}⟧`;
+      let tokStart = segStartIdx + im.start;
+      let tokEnd = Math.min(cleanText.length, segStartIdx + im.end);
+      if (tokEnd <= tokStart) {
+        if (tokStart >= cleanText.length) {
+          tokStart = Math.max(0, cleanText.length - 1);
+        }
+        tokEnd = Math.min(cleanText.length, tokStart + 1);
+      }
+      tokens.push({
+        id,
+        placeholder,
+        latex: cleanInlineLatex,
+        rawText: im.raw,
+        startIdx: tokStart,
+        endIdx: tokEnd,
+      });
+      translationText += placeholder;
+      localPos = im.end;
+    }
+    if (localPos < segText.length) {
+      translationText += segText.slice(localPos);
+    }
+  };
+
   for (const seg of segments) {
     if (!seg.text) continue;
     // Advance cleanCursor past any leading synthetic space
@@ -1365,83 +1817,76 @@ export function buildInlineMathRegistry<TSpan>(
       cleanCursor++;
     }
 
-    let segStart = cleanText.indexOf(seg.text, cleanCursor);
-    if (segStart < 0 && seg.text.trim()) {
-      segStart = cleanText.indexOf(seg.text.trim(), cleanCursor);
+    let actualStart = -1;
+    let segEnd = -1;
+    if (
+      typeof seg.__bufStart === 'number' &&
+      typeof seg.__bufEnd === 'number' &&
+      seg.__bufStart >= cleanCursor &&
+      seg.__bufEnd <= cleanText.length &&
+      seg.__bufEnd > seg.__bufStart
+    ) {
+      const directSlice = cleanText.slice(seg.__bufStart, seg.__bufEnd);
+      if (directSlice === seg.text || directSlice.trim() === seg.text.trim()) {
+        actualStart = seg.__bufStart;
+        segEnd = seg.__bufEnd;
+      }
     }
-    let actualStart = segStart >= 0 ? segStart : Math.min(cleanCursor, Math.max(0, cleanText.length - 1));
+
+    if (actualStart < 0) {
+      let segStart = cleanText.indexOf(seg.text, cleanCursor);
+      if (segStart < 0 && seg.text.trim()) {
+        segStart = cleanText.indexOf(seg.text.trim(), cleanCursor);
+      }
+      actualStart = segStart >= 0 ? segStart : Math.min(cleanCursor, Math.max(0, cleanText.length - 1));
+      segEnd = Math.min(cleanText.length, actualStart + Math.max(1, seg.text.length));
+      if (segEnd <= actualStart) {
+        if (actualStart >= cleanText.length) {
+          actualStart = Math.max(0, cleanText.length - 1);
+        }
+        segEnd = Math.min(cleanText.length, actualStart + 1);
+      }
+    }
+
     if (actualStart > cleanCursor) {
       translationText += cleanText.slice(cleanCursor, actualStart);
       cleanCursor = actualStart;
     }
 
-    let segEnd = Math.min(cleanText.length, actualStart + Math.max(1, seg.text.length));
-    if (segEnd <= actualStart) {
-      if (actualStart >= cleanText.length) {
-        actualStart = Math.max(0, cleanText.length - 1);
-      }
-      segEnd = Math.min(cleanText.length, actualStart + 1);
-    }
-
     if (seg.kind === 'math' && seg.latex && seg.latex.trim()) {
       const rawTrim = seg.text.trim();
-      const texTrim = seg.latex.trim();
-      // Trivial standalone ASCII punctuation/digits like `(1)` or `,` don't need a math placeholder
-      const isTrivialAscii = /^[,.;:()[\]0-9+\-]+$/.test(rawTrim) && texTrim === rawTrim;
-      if (isTrivialAscii) {
-        translationText += seg.text;
+      if (isLeakedProseMathSegment(rawTrim)) {
+        appendBodySegment(seg.text, actualStart);
       } else {
-        tokenSeq++;
-        const id = `M${tokenSeq}`;
-        const placeholder = `⟦${id}⟧`;
-        seg.tokenId = id;
-        tokens.push({
-          id,
-          placeholder,
-          latex: texTrim,
-          rawText: rawTrim || texTrim,
-          startIdx: actualStart,
-          endIdx: segEnd,
-        });
-        translationText += placeholder;
-      }
-    } else {
-      // Check if an upright `body` segment still contains Unicode math substrings (`α`, `x ∈ ℝ^d`)
-      const inlineMatches = findInlineMathSubstrings(seg.text);
-      if (inlineMatches.length === 0) {
-        translationText += seg.text;
-      } else {
-        let localPos = 0;
-        for (const im of inlineMatches) {
-          if (im.start > localPos) {
-            translationText += seg.text.slice(localPos, im.start);
-          }
+        const texTrim = sanitizeMathLatex(seg.latex.trim());
+        // Trivial standalone ASCII punctuation/digits/daggers/isolated braces don't need a math placeholder
+        const isTrivialAscii =
+          (/^[,.;:()[\]{}0-9+\-]+$/.test(rawTrim) && (texTrim === rawTrim || texTrim === `\\${rawTrim}`)) ||
+          /^[.,;:!?(){}[\]†‡∗•·]$/.test(rawTrim) ||
+          !texTrim;
+        if (isTrivialAscii) {
+          translationText += seg.text;
+        } else {
           tokenSeq++;
           const id = `M${tokenSeq}`;
           const placeholder = `⟦${id}⟧`;
-          let tokStart = actualStart + im.start;
-          let tokEnd = Math.min(cleanText.length, actualStart + im.end);
-          if (tokEnd <= tokStart) {
-            if (tokStart >= cleanText.length) {
-              tokStart = Math.max(0, cleanText.length - 1);
-            }
-            tokEnd = Math.min(cleanText.length, tokStart + 1);
-          }
+          seg.tokenId = id;
+          seg.latex = texTrim;
           tokens.push({
             id,
             placeholder,
-            latex: im.latex,
-            rawText: im.raw,
-            startIdx: tokStart,
-            endIdx: tokEnd,
+            latex: texTrim,
+            rawText: rawTrim || texTrim,
+            startIdx: actualStart,
+            endIdx: segEnd,
+            ...(seg.cropRect ? { cropRect: seg.cropRect } : {}),
           });
           translationText += placeholder;
-          localPos = im.end;
-        }
-        if (localPos < seg.text.length) {
-          translationText += seg.text.slice(localPos);
         }
       }
+    } else {
+      // Check if an upright `body` segment still contains Unicode math substrings (`α`, `x ∈ ℝ^d`)
+      appendBodySegment(seg.text, actualStart);
     }
 
     cleanCursor = segEnd;
@@ -1475,11 +1920,12 @@ export function resolveInlineMathPlaceholders(
     byId.set(t.id.toUpperCase(), t);
   }
 
-  // Match canonical `⟦M1⟧` as well as forgiving bracket variants LLMs occasionally emit (`【M1】`, `[M1]`, `⟪M1⟫`, `〖M1〗`)
+  // Match canonical `⟦M1⟧` as well as forgiving bracket/math variants LLMs occasionally emit
+  // (`【M1】`, `[M1]`, `⟪M1⟫`, `〖M1〗`, `⟨M1⟩`, `（M1）`, `$M1$`, `$M_1$`, `$M_{1}$`, `\(M1\)`)
   return translatedText.replace(
-    /(?:⟦|【|〖|⟪|\[\s*)\s*(M\d{1,3})\s*(?:⟧|】|〗|⟫|\s*\])|\$(M\d{1,3})\$/gi,
-    (full, id1, id2) => {
-      const key = String(id1 || id2 || '').toUpperCase();
+    /(?:⟦|【|〖|⟪|⟨|（|\[\s*)\s*(M\d{1,3})\s*(?:⟧|】|〗|⟫|⟩|）|\s*\])|\$\s*M_?\{?(\d{1,3})\}?\s*\$|\\\(\s*(M\d{1,3})\s*\\\)/gi,
+    (full, id1, num2, id3) => {
+      const key = (id1 ? id1 : num2 ? `M${num2}` : id3 || '').toUpperCase();
       const tok = byId.get(key);
       return tok ? renderToken(tok) : full;
     }

@@ -28,6 +28,8 @@ export interface PdfTextItemLike {
 
 export interface DecodedGlyphItem {
   index: number;
+  /** UTF-16 offset inside original textContent item (when split into multiple glyphs) */
+  spanOffset?: number;
   rawStr: string;
   text: string;
   latex: string;
@@ -88,6 +90,9 @@ export interface TableRegionBox {
   minY: number;
   maxY: number;
   ruleCount: number;
+  source?: 'rules' | 'rects' | 'borderless';
+  /** Internal horizontal rule Y coordinates (bottom-up) such as header underline or cmidrules */
+  subRulesY?: number[];
 }
 
 export interface ClassifiedPageVectors extends RawPageGraphics {
@@ -126,6 +131,8 @@ export interface InlineMathToken {
   startIdx: number;
   /** Character end offset in para.cleanText (exclusive) */
   endIdx: number;
+  /** Optional top-down PDF crop rect for high-precision cropped rendering / VLM fallback */
+  cropRect?: TopDownRect;
 }
 
 export interface SentenceSpan {
@@ -146,6 +153,7 @@ export type ParagraphType =
   | 'heading'
   | 'body'
   | 'formula'
+  | 'table'
   | 'caption'
   | 'footnote'
   | 'figure-label'
@@ -157,6 +165,7 @@ export interface ParagraphSegment<TSpan = unknown> {
   text: string;
   latex?: string;
   tokenId?: string;
+  cropRect?: TopDownRect;
   spanRef?: TSpan | null;
   spans: TSpan[];
   items: PdfTextItemLike[];
@@ -164,6 +173,8 @@ export interface ParagraphSegment<TSpan = unknown> {
   __spanStart?: number;
   __spanEnd?: number;
   __spanLen?: number;
+  __bufStart?: number;
+  __bufEnd?: number;
   runId?: number | null;
   _hadLeadingSpace?: boolean;
 }
@@ -185,8 +196,14 @@ export interface AcademicParagraph<TSpan = unknown> {
   translation: string;
   sentenceTranslations: string[];
   visionLatex?: string;
+  /** Local neural formula model (e.g. PP-FormulaNet) recognized LaTeX */
+  modelLatex?: string;
   equationTag?: string;
-  localMath?: Array<{ text: string; latex: string; id?: string }>;
+  localMath?: Array<{ text: string; latex: string; id?: string; cropRect?: TopDownRect }>;
+  /** Reconstructed structured table fields when type === 'table' */
+  tableMarkdown?: string;
+  tableHeaders?: string[];
+  tableRows?: string[][];
   /** PDF bottom-up bounds */
   minX: number;
   maxX: number;

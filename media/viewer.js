@@ -1117,6 +1117,7 @@
             const para = (targetList || []).find(p => p && Number(p.id) === Number(pending.paraId));
             if (para) {
               para.visionLatex = cleanTex;
+              if (para.modelLatex) para.modelLatex = cleanTex;
               if (pending.page === currentPage) {
                 const card = document.getElementById(`transCard_${pending.page}_${para.id}`);
                 if (card) {
@@ -1136,6 +1137,9 @@
           }
           if (pending.btn && pending.btn.isConnected) {
             pending.btn.disabled = false;
+            if (pending.btn.classList && pending.btn.classList.contains('btn-formula-vlm-ocr')) {
+              pending.btn.textContent = 'VLM 识别';
+            }
           }
         }
         break;
@@ -1148,6 +1152,9 @@
           cardFormulaOcrPending.delete(msg.requestId);
           if (pending.btn && pending.btn.isConnected) {
             pending.btn.disabled = false;
+            if (pending.btn.classList && pending.btn.classList.contains('btn-formula-vlm-ocr')) {
+              pending.btn.textContent = 'VLM 识别';
+            }
           }
           showReaderToast(`识别未完成：${msg.errorText || '请检查网络或配置'}`, 'error');
         }
@@ -2981,8 +2988,16 @@
                 break;
               }
               if (target) {
-                const splitWord = /-$/.test(tail);
-                const prefix = splitWord ? tail.slice(0, -1) : `${tail} `;
+                const hasWrapHyphen = /[-‐]$/.test(tail);
+                const tailPrevWord = hasWrapHyphen ? (tail.match(/([A-Za-z-]+)[-‐]$/) || ['', ''])[1] : '';
+                const headNextWord = hasWrapHyphen ? (headRaw.trim().match(/^[A-Za-z-]+/) || [''])[0] : '';
+                const v2Join = typeof getV2 === 'function' ? getV2() : (typeof window !== 'undefined' && window.AcademicV2 ? window.AcademicV2 : null);
+                const keepCompound =
+                  hasWrapHyphen &&
+                  v2Join &&
+                  typeof v2Join.isProtectedCompoundHyphen === 'function' &&
+                  v2Join.isProtectedCompoundHyphen(tailPrevWord, headNextWord);
+                const prefix = hasWrapHyphen ? (keepCompound ? tail : tail.slice(0, -1)) : `${tail} `;
                 target.cleanText = prefix + headRaw;
                 if (typeof target.translationText === 'string' && target.translationText) {
                   target.translationText = prefix + target.translationText;
@@ -2996,7 +3011,6 @@
                 const pad = new Array(prefix.length);
                 for (let i = 0; i < prefix.length; i++) pad[i] = { span: null, offset: 0 };
                 target.charMap = pad.concat(target.charMap || []);
-                const v2Join = typeof getV2 === 'function' ? getV2() : (typeof window !== 'undefined' && window.AcademicV2 ? window.AcademicV2 : null);
                 target.sentencesEn = (v2Join && typeof v2Join.splitSentencesBilingual === 'function')
                   ? v2Join.splitSentencesBilingual(target.cleanText)
                   : splitEnglishSentencesSmart(target.cleanText);
@@ -3066,15 +3080,21 @@
       if (typeof pageV2SolvedCache !== 'undefined') {
         pageV2SolvedCache.set(pageNum, solved);
       }
-      // 同步已解码的字形文本到 DOM textDivs（彻底消除 \u000f 等控制符残渣），并写入 data-para-id
+      // 同步已解码的字形文本到 DOM textDivs（先按 g.index 聚合多段拆分的字形，避免后片覆盖前片），并写入 data-para-id
+      const divTextAgg = new Map();
       (solved.glyphs || []).forEach(g => {
         const div = textDivs && textDivs[g.index];
-        if (div) {
-          if (g.isDelimiterExt) div._isDelimiterExt = true;
-          if (typeof g.text === 'string' && div.textContent !== g.text) {
-            div.textContent = g.text;
-          }
-          if (Number.isFinite(g.y)) div._pdfY = g.y;
+        if (!div) return;
+        if (g.isDelimiterExt) div._isDelimiterExt = true;
+        if (typeof g.text === 'string') {
+          divTextAgg.set(g.index, (divTextAgg.get(g.index) || '') + g.text);
+        }
+        if (Number.isFinite(g.y) && div._pdfY === undefined) div._pdfY = g.y;
+      });
+      divTextAgg.forEach((fullText, idx) => {
+        const div = textDivs && textDivs[idx];
+        if (div && div.textContent !== fullText) {
+          div.textContent = fullText;
         }
       });
       const v2Paras = Array.isArray(solved.paras) ? solved.paras : [];
@@ -7149,7 +7169,23 @@
    * 视觉模型给了 latex 的，卡片会把公式渲染出来（见 renderCardFormulaHtml）。
    */
   function isUntranslatablePara(para) {
-    return isFigureLabelPara(para) || (!!para && para.type === 'formula');
+    return isFigureLabelPara(para) || (!!para && (para.type === 'formula' || para.type === 'table' || para.type === 'metadata' || !!para.algorithm));
+  }
+
+  function isProperNounOrRefPara(para) {
+    if (!para) return false;
+    if (para.type === 'metadata' || para.type === 'figure-label') return true;
+    const t = String(para.cleanText || '').trim();
+    if (!t) return false;
+    if (/\S+@\S+\.\S+/.test(t)) return true;
+    if (/^\[\d{1,3}\]\s+[A-Z]/.test(t) && (/\b(?:19|20)\d{2}\b/.test(t) || /[A-Z]\.\s*[A-Z]\./.test(t))) return true;
+    const stops = (t.match(/\b(?:the|a|an|is|are|was|were|be|been|we|our|this|that|these|those|which|with|for|from)\b/g) || []).length;
+    const words = t.match(/[A-Za-z][A-Za-z'-]*/g) || [];
+    const caps = words.filter(w => /^[A-Z]/.test(w)).length;
+    if (stops <= 1 && !/[.!?]\s*$/.test(t) && (/[*†‡∗]|\b[A-Z][a-z]+\d+(?:,\d+)*\b/.test(t) || (words.length >= 2 && caps / Math.max(1, words.length) >= 0.72))) {
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -7163,6 +7199,7 @@
    * 它有 20+ 个字母、是完整句子）—— 所以同时要求字母数很少、成词数很少。
    */
   function isFormulaLikePara(para) {
+    if (!para || para.type === 'table' || para.algorithm) return false;
     const text = (para && para.cleanText) || '';
     if (!text.trim()) return false;
     if (/[\u4e00-\u9fff]/.test(text)) return false; // 已经是中文，没什么可判的
@@ -7188,8 +7225,8 @@
    */
   function isFormulaResiduePara(para) {
     if (!para) return false;
-    // 标题、章节、摘要、关键词、图注绝对不能被当成公式碎片跳过翻译
-    if (para.type === 'title' || para.type === 'heading' || para.type === 'abstract' || para.type === 'keywords' || para.type === 'caption') {
+    // 标题、章节、摘要、关键词、图注、表格、算法绝对不能被当成公式碎片跳过卡片渲染
+    if (para.type === 'title' || para.type === 'heading' || para.type === 'abstract' || para.type === 'keywords' || para.type === 'caption' || para.type === 'table' || para.algorithm) {
       return false;
     }
     const text = String((para && para.cleanText) || '').replace(/\s+/g, ' ').trim();
@@ -7266,8 +7303,9 @@
           id: p.id,
           // 纯公式/符号段在快照里标成 formula：导出时据此写"（公式/符号段落，无需翻译）"，
           // 而不是含混的"（本段尚未翻译）"——后者会让人以为翻译失败了。
-          type: isFormulaLikePara(p) ? 'formula' : p.type || 'body',
+          type: p.type === 'table' ? 'table' : (isFormulaLikePara(p) ? 'formula' : p.type || 'body'),
           cleanText: p.cleanText,
+          tableMarkdown: String(p.tableMarkdown || '').trim(),
           sentencesEn: (p.sentencesEn || []).map(s => ({ text: s.text })),
           // 【必须在这里解析】段落对象上的 translation 只有在"本次会话刚翻好"时才有值；
           // 命中缓存（重开插件再导出）时它是空的，译文其实躺在 paperData.translations 里。
@@ -7544,7 +7582,8 @@
     caption: '图表题注',
     footnote: '脚注',
     significance: '意义声明',
-    formula: '公式/符号'
+    formula: '公式/符号',
+    table: '数据表格'
   };
 
   /**
@@ -8907,7 +8946,12 @@
           }
           return visionInline.length ? applyInlineMathToMarkdown(s0, visionInline) : s0;
         };
-        if (para.type === 'formula' && canonLatex) {
+        const tableMd = String(para.tableMarkdown || '').trim();
+        if (para.type === 'table' && tableMd) {
+          md += `**表格（结构化提取）**\n\n${tableMd}\n\n`;
+        } else if (para.algorithm) {
+          md += `**算法伪代码**\n\n\`\`\`text\n${sourceText}\n\`\`\`\n\n`;
+        } else if (para.type === 'formula' && canonLatex) {
           const src = modelLatex ? '本地模型识别，已通过与文本层的字符守恒校验' : '由 PDF 字体与位置精确抽取';
           md += `**公式（${src}，可直接渲染）**\n\n$$\n${canonLatex}\n$$\n\n`;
           md += `<sub>公式不翻译；下面是字符层抽取结果（可能有误，仅备查）：${escapeHtml(sourceText)}</sub>\n\n`;
@@ -8919,10 +8963,10 @@
             const zhLines = (sentences && sentences.length === enLines.length ? sentences : [translation]).map(restoreZhMd);
             md += `**译文**\n\n${mdQuoteLines(zhLines)}\n\n`;
           } else {
-            // 公式/符号段落本来就没有可翻译的文字，别说成"尚未翻译"（会被当成失败）
+            // 公式/表格/符号段落本来就没有可翻译的文字，别说成"尚未翻译"（会被当成失败）
             md +=
-              para.type === 'formula'
-                ? `**译文**\n\n*（公式/符号段落，无需翻译）*\n\n`
+              para.type === 'formula' || para.type === 'table'
+                ? `**译文**\n\n*（${para.type === 'table' ? '表格' : '公式/符号'}段落，无需翻译）*\n\n`
                 : `**译文**\n\n*（本段尚未翻译）*\n\n`;
           }
         }
@@ -9703,6 +9747,99 @@
     return `${pageNum}|${f(rect.x0)},${f(rect.y0)},${f(rect.x1)},${f(rect.y1)}`;
   }
 
+  /** 解析块级公式在 PDF 页面中的顶下坐标系裁切框（pt）。 */
+  function resolveBlockFormulaRect(para, pageNum, canvasRect, pxPerCss, base, isParaCrop) {
+    if (!para || !base) return null;
+    if (isParaCrop) {
+      return formulaCropPdfRect(
+        spanBoxesOf(para, canvasRect, pxPerCss, currentScale),
+        currentScale, 3, 6, base.width, base.height,
+      );
+    }
+    if (para.formulaCropRect && Number.isFinite(para.formulaCropRect.x0)) {
+      return para.formulaCropRect;
+    }
+    const mathRuns = pageMathRuns.get(pageNum) || [];
+    return (para.formulaByMergedRows
+      ? formulaCropPdfRect(
+          spanBoxesOf(para, canvasRect, pxPerCss, currentScale),
+          currentScale, 3, 10, base.width, base.height,
+        )
+      : null) ||
+      formulaCropRectFromMathRuns(para, mathRuns, base.width, base.height, {
+        block: true,
+        allSpans: pageAllSpans.get(pageNum) || [],
+      }) ||
+      formulaCropPdfRect(
+        spanBoxesOf(para, canvasRect, pxPerCss, currentScale),
+        currentScale, 3, 8, base.width, base.height,
+      );
+  }
+
+  /** 按需为单条公式现裁原图（关闭自动裁图开关时，点“VLM 识别”也能立刻拿到高清图）。 */
+  async function ensureParaFormulaCropDataUrl(pageNum, para) {
+    if (!para) return '';
+    if (para._lastCropDataUrl) return para._lastCropDataUrl;
+    if (!pdfDoc) return '';
+    const wrap = document.getElementById(`pageWrapper_${pageNum}`);
+    const canvasEl = wrap ? wrap.querySelector('canvas.pdf-canvas') || wrap.querySelector('canvas') : null;
+    if (!canvasEl || !canvasEl.width) return '';
+    const canvasRect = canvasEl.getBoundingClientRect();
+    if (canvasRect.width <= 0) return '';
+    const pxPerCss = canvasEl.width / canvasRect.width;
+    let page;
+    let base;
+    try {
+      page = await pdfDoc.getPage(pageNum);
+      base = page.getViewport({ scale: 1 });
+    } catch (e) {
+      return '';
+    }
+    const rect = resolveBlockFormulaRect(para, pageNum, canvasRect, pxPerCss, base, false);
+    if (!rect) return '';
+    let scale = FORMULA_CROP_SCALE;
+    const longest = Math.max(base.width, base.height);
+    if (longest * scale > FORMULA_CROP_MAX_CANVAS) scale = FORMULA_CROP_MAX_CANVAS / longest;
+    const vp = page.getViewport({ scale });
+    const full = document.createElement('canvas');
+    full.width = Math.max(1, Math.ceil(vp.width));
+    full.height = Math.max(1, Math.ceil(vp.height));
+    try {
+      const fctx = full.getContext('2d');
+      fctx.fillStyle = '#ffffff';
+      fctx.fillRect(0, 0, full.width, full.height);
+      await page.render({ canvasContext: fctx, viewport: vp }).promise;
+    } catch (e) {
+      return '';
+    }
+    const v2Crop = getV2();
+    let dataUrl = '';
+    if (v2Crop && typeof v2Crop.cropFormulaCanvasWithMasks === 'function') {
+      dataUrl = v2Crop.cropFormulaCanvasWithMasks(full, scale, rect) || '';
+    } else {
+      const sx = Math.max(0, Math.floor(rect.x0 * scale));
+      const sy = Math.max(0, Math.floor(rect.y0 * scale));
+      const sw = Math.min(full.width - sx, Math.ceil((rect.x1 - rect.x0) * scale));
+      const sh = Math.min(full.height - sy, Math.ceil((rect.y1 - rect.y0) * scale));
+      if (sw >= 6 && sh >= 6) {
+        const crop = document.createElement('canvas');
+        crop.width = sw;
+        crop.height = sh;
+        const cctx = crop.getContext('2d');
+        cctx.fillStyle = '#ffffff';
+        cctx.fillRect(0, 0, sw, sh);
+        cctx.drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
+        try {
+          dataUrl = crop.toDataURL('image/png');
+        } catch (e) {
+          dataUrl = '';
+        }
+      }
+    }
+    if (dataUrl) para._lastCropDataUrl = dataUrl;
+    return dataUrl;
+  }
+
   /**
    * 卡片已经用 KaTeX 出来之后，再把公式正文换成页面裁图。
    *
@@ -9714,7 +9851,9 @@
     const wantCrop = formulaAsImageAllowed;
     const wantModel = formulaModelEnabled;
     if ((!wantCrop && !wantModel) || !pdfDoc) return;
-    const bodies = Array.from(document.querySelectorAll('.card-formula-body[data-crop-para], .para-crop[data-crop-para]'));
+    const cropBodies = Array.from(document.querySelectorAll('.card-formula-body[data-crop-para], .para-crop[data-crop-para]'));
+    const formulaBodies = Array.from(document.querySelectorAll('.card-formula-body[data-formula-para]'));
+    const bodies = Array.from(new Set([...cropBodies, ...formulaBodies]));
     /*
      * 先做一次廉价预检再决定要不要渲染整页。
      * 一页 3× 全页 canvas 是这里最重的一步（长文档翻页能明显感觉到），
@@ -9724,7 +9863,7 @@
       p => p && (p.type === 'formula' ||
         (Array.isArray(p.segments) && p.segments.some(s => s && s.kind === 'math' && String(s.text || '').trim())))
     );
-    const needCrop = wantCrop && bodies.some(b => !b.getAttribute('data-crop-done'));
+    const needCrop = wantCrop && cropBodies.some(b => !b.getAttribute('data-crop-done'));
     const needModel = wantModel && hasMathCand;
     if (!needCrop && !needModel) return;
     const myToken = ++formulaCropToken;
@@ -9813,47 +9952,28 @@
     };
 
     let applied = 0;
-    const mathRuns = pageMathRuns.get(pageNum) || [];
-    /** 行间公式：卡片上那一块（裁图显示） */
+    /** 行间公式：卡片上那一块（支持裁图与单行 KaTeX 双路线，且均缓存 _lastCropDataUrl 供 VLM 识别使用） */
     const blockTargets = [];
+    const seenBlockIds = new Set();
     for (const body of bodies) {
-      const pid = body.getAttribute('data-crop-para');
+      const hasCropAttr = body.hasAttribute('data-crop-para');
+      const pid = body.getAttribute('data-crop-para') || body.getAttribute('data-formula-para');
       const para = (paragraphs || []).find(p => String(p && p.id) === String(pid));
       if (!para) continue;
       const isParaCrop = !!(body.classList && body.classList.contains('para-crop'));
-      const rect = isParaCrop
-        ? formulaCropPdfRect(
-            spanBoxesOf(para, canvasRect, pxPerCss, currentScale),
-            currentScale, 3, 6, base.width, base.height,
-          )
-        : (para.formulaCropRect && Number.isFinite(para.formulaCropRect.x0))
-          ? para.formulaCropRect
-          : (para.formulaByMergedRows
-            ? formulaCropPdfRect(
-                spanBoxesOf(para, canvasRect, pxPerCss, currentScale),
-                currentScale, 3, 10, base.width, base.height,
-              )
-            : null) ||
-            formulaCropRectFromMathRuns(para, mathRuns, base.width, base.height, {
-              block: true,
-              allSpans: pageAllSpans.get(pageNum) || [],
-            }) ||
-            formulaCropPdfRect(
-              spanBoxesOf(para, canvasRect, pxPerCss, currentScale),
-              currentScale, 3, 8, base.width, base.height,
-            );
+      const rect = resolveBlockFormulaRect(para, pageNum, canvasRect, pxPerCss, base, isParaCrop);
       if (!rect) continue;
       const dataUrl = cropDataUrl(rect);
       if (!dataUrl) continue;
       para._lastCropDataUrl = dataUrl;
 
-      if (wantCrop) {
+      if (wantCrop && hasCropAttr) {
         body.innerHTML = `<img class="formula-crop-img" src="${dataUrl}" alt="公式原图（按 PDF 版式裁切）" title="按 PDF 版式原样裁切，未做 LaTeX 重建">`;
         body.setAttribute('data-crop-done', '1');
         const label = body.parentElement ? body.parentElement.querySelector('[data-formula-crop-label]') : null;
         // 标签必须跟着改：现在显示的是"图像"，不能再声称"由字体与位置精确抽取的 LaTeX"
         if (label) label.textContent = '公式（按 PDF 版式原样裁切，内容是图像）';
-        if (body.classList && body.classList.contains('para-crop')) {
+        if (isParaCrop) {
           // 正文段的原文栏：补一句说明，读者才知道这栏为什么是图
           const note = document.createElement('div');
           note.className = 'para-crop-note';
@@ -9862,12 +9982,16 @@
         }
         applied += 1;
       }
-      blockTargets.push({ key: `b${para.id}`, para, kind: 'block', text: para.cleanText || '', rect });
+      if (!isParaCrop && para.type === 'formula' && !seenBlockIds.has(para.id)) {
+        seenBlockIds.add(para.id);
+        blockTargets.push({ key: `b${para.id}`, para, kind: 'block', text: para.cleanText || '', rect });
+      }
     }
     if (applied > 0) console.log(`[Viewer] 第 ${pageNum} 页 ${applied} 条公式改为版面裁图`);
 
     if (!wantModel) return;
     // 归档里恢复出来的结果也要立刻显示（否则得等到下一次翻页才生效）
+    refreshBlockFormulaFromModel(pageNum, paragraphs);
     refreshInlineMathFromModel(paragraphs);
     await runFormulaModel(pageNum, paragraphs, blockTargets, cropDataUrl, base, myToken, canvasRect, pxPerCss);
   }
@@ -9896,10 +10020,20 @@
         const text = String(seg.text || '').trim();
         if (!text) return;
         /*
-         * 行内公式同样先走 run 几何框：按字符比例切一个 span 只能保证"大概在这里"，
-         * 而 run 的 box 是字形真实边界（根号、上下标都在里面）。
+         * 行内公式优先使用排版引擎生成的 seg.cropRect（已含上下邻行安全间隙与下标外扩），
+         * 其次退回到 mathRuns 几何框或按字符比例切 span。
          */
+        const segRect = (seg.cropRect && Number.isFinite(seg.cropRect.x0) &&
+          seg.cropRect.x1 > seg.cropRect.x0 && seg.cropRect.y1 > seg.cropRect.y0)
+          ? {
+              x0: Math.max(0, seg.cropRect.x0 - 1.5),
+              y0: Math.max(0, seg.cropRect.y0 - 1.5),
+              x1: Math.min(base.width, seg.cropRect.x1 + 1.5),
+              y1: Math.min(base.height, seg.cropRect.y1 + 1.5),
+            }
+          : null;
         const rect =
+          segRect ||
           formulaCropRectFromMathRuns(
             { rawSpans: seg.spans || [], segments: [seg] },
             pageMathRuns.get(pageNum) || [],
@@ -9973,7 +10107,8 @@
     if (acceptedBlock + acceptedInline === 0) return;
     console.log(`[Viewer] 第 ${pageNum} 页本地模型采纳：行间 ${acceptedBlock} 条、行内 ${acceptedInline} 条`);
 
-    // 行内公式就地换掉 KaTeX 内容（原文栏的可见改善就在这一步）
+    // 行间与行内公式就地刷新 DOM，并更新“复制 LaTeX”数据源
+    if (acceptedBlock > 0) refreshBlockFormulaFromModel(pageNum, paragraphs);
     if (acceptedInline > 0) refreshInlineMathFromModel(paragraphs);
     // 归档一次，让导出/问 AI/索引立刻用上新结果
     try {
@@ -9981,6 +10116,33 @@
     } catch (e) {
       console.warn('[Viewer] 归档模型公式失败:', e);
     }
+    if (acceptedBlock > 0) {
+      invalidateMathIndex();
+      if (dom.indexView && dom.indexView.classList.contains('active')) renderMathIndexPanel();
+    }
+  }
+
+  /** 将已通过守恒校验的行间公式 modelLatex 同步回卡片 DOM（不覆盖已裁切的原图）。 */
+  function refreshBlockFormulaFromModel(pageNum, paragraphs) {
+    let updated = 0;
+    for (const para of paragraphs || []) {
+      const mTex = para && String(para.modelLatex || '').trim();
+      if (!mTex) continue;
+      const card = document.getElementById(`transCard_${pageNum}_${para.id}`);
+      if (!card) continue;
+      const cleanTex = normalizeFormulaSpacing(mTex);
+      const copyBtn = card.querySelector('.btn-formula-copy');
+      if (copyBtn) copyBtn.setAttribute('data-latex', cleanTex);
+      const body = card.querySelector('.card-formula-body');
+      const hasCropImg = !!(body && (body.getAttribute('data-crop-done') || body.querySelector('img.formula-crop-img')));
+      if (body && !hasCropImg) {
+        body.innerHTML = renderVisionMathHtml(cleanTex, true);
+        const label = card.querySelector('.card-formula-label');
+        if (label) label.textContent = '公式（本地模型识别，已通过字符守恒校验）';
+      }
+      updated += 1;
+    }
+    if (updated > 0) console.log(`[Viewer] 行间公式已同步本地模型 LaTeX ${updated} 处`);
   }
 
   /**
@@ -10047,8 +10209,14 @@
   }
 
 
+  /** 优先取已通过字符守恒校验的 modelLatex，其次退回到 visionLatex / 规则 LaTeX。 */
+  function getCanonicalBlockLatex(para) {
+    if (!para) return '';
+    return String(para.modelLatex || para.visionLatex || '').trim();
+  }
+
   function canRenderBlockFormulaAsKatex(para, latex) {
-    if (!para || !latex || !canRenderMath(latex)) return false;
+    if (!para || !latex || !canRenderMath(latex, true)) return false;
     if (para.formulaByMergedRows || para.formulaByLayout || para.formulaByShape) return false;
     const segs = Array.isArray(para.segments) ? para.segments : [];
     const bodySegs = segs.filter(
@@ -10080,8 +10248,11 @@
   }
 
   function renderCardFormulaHtml(para, inline) {
-    const rawLatex = String(para.visionLatex || '').trim();
-    const latex = normalizeFormulaSpacing(rawLatex);
+    const rawLatex = getCanonicalBlockLatex(para);
+    const v2San = typeof getV2 === 'function' ? getV2() : (typeof window !== 'undefined' && window.AcademicV2 ? window.AcademicV2 : null);
+    const sanitized = v2San && typeof v2San.sanitizeMathLatex === 'function' ? v2San.sanitizeMathLatex(rawLatex) : rawLatex;
+    const latex = normalizeFormulaSpacing(sanitized);
+    const isVerifiedModel = !!(para && String(para.modelLatex || '').trim());
     /*
      * 【没有 latex 也要出卡片】只要允许版面裁图，公式本来就不需要"重建"。
      * 实测 Xu 2020 第 4 页式(5)：localMath 抽出来的 latex 是
@@ -10095,25 +10266,107 @@
      */
     const preferKatex = !inline && canRenderBlockFormulaAsKatex(para, latex);
     const cropAttr = (!inline && formulaAsImageAllowed && !preferKatex) ? ` data-crop-para="${String(para.id)}"` : '';
+    const formulaParaAttr = !inline ? ` data-formula-para="${String(para.id)}"` : '';
     const canCrop = !inline && formulaAsImageAllowed && !preferKatex;
     if (!latex && !canCrop) return renderFigureLabelNoticeHtml(para);
     const labelAttr = cropAttr ? ' data-formula-crop-label' : '';
-    const bodyHtml = latex
+    const bodyHtml = latex && canRenderMath(latex, !inline)
       ? renderVisionMathHtml(latex, true)
-      : '<div class="crop-pending">正在按版面裁取公式原图…</div>';
+      : canCrop
+        ? '<div class="crop-pending">正在按版面裁取公式原图…</div>'
+        : `<div class="formula-raw-fallback">${escapeHtml(String((para && para.cleanText) || latex || ''))}</div>`;
     const toolsHtml = (latex || canCrop)
       ? `
         <div class="card-formula-tools">
           <button class="btn-formula-ask" data-para-id="${para.id}" type="button" title="按“逐符号 + 小例子”讲透这条公式（支持自动附带公式裁图与规范 LaTeX）">讲透这条公式</button>
+          <button class="btn-formula-vlm-ocr" data-para-id="${para.id}" type="button" title="截取这条公式原图调用视觉大模型精校为 LaTeX">VLM 识别</button>
           <button class="btn-formula-copy" data-latex="${escapeHtml(latex)}" type="button" title="复制这条公式的 LaTeX 源码">复制 LaTeX</button>
         </div>`
       : '';
+    const defaultLabel = inline
+      ? '本段公式（由 PDF 字体与位置精确抽取）'
+      : isVerifiedModel
+        ? '公式（本地模型识别，已通过字符守恒校验）'
+        : '公式（由 PDF 字体与位置精确抽取）';
     return `
       <div class="card-formula-block${inline ? ' card-formula-inline' : ''}">
-        <div class="card-formula-label"${labelAttr}>${inline ? '本段公式（由 PDF 字体与位置精确抽取）' : '公式（由 PDF 字体与位置精确抽取）'}</div>
-        <div class="card-formula-body"${cropAttr}>${bodyHtml}</div>
+        <div class="card-formula-label"${labelAttr}>${defaultLabel}</div>
+        <div class="card-formula-body"${formulaParaAttr}${cropAttr}>${bodyHtml}</div>
         ${toolsHtml}
         <div class="card-formula-note">${inline ? '行内公式不参与翻译' : (canCrop ? '公式优先按页面原图展示；不参与翻译' : '公式不参与翻译')}</div>
+      </div>
+    `;
+  }
+
+  /** 将 GFM / 结构化表格渲染为可横向滚动的语义化表格卡片。 */
+  function renderCardTableHtml(para) {
+    let headers = Array.isArray(para && para.tableHeaders) ? para.tableHeaders.slice() : [];
+    let rows = Array.isArray(para && para.tableRows) ? para.tableRows.slice() : [];
+    const mdText = String((para && para.tableMarkdown) || '').trim();
+    if ((!headers.length || !rows.length) && mdText) {
+      const mdLines = mdText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const parseMdRow = line => line.replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      if (mdLines.length >= 2) {
+        headers = parseMdRow(mdLines[0]);
+        rows = mdLines
+          .slice(1)
+          .filter(line => !/^\|?(?:\s*:?-{2,}:?\s*\|?)+\s*$/.test(line))
+          .map(parseMdRow);
+      }
+    }
+    const tableBodyHtml = headers.length > 0
+      ? `
+        <div class="card-table-scroll">
+          <table class="card-structured-table">
+            <thead><tr>${headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>
+            <tbody>${rows.map(r => `<tr>${headers.map((_, ci) => `<td>${escapeHtml(String((r && r[ci]) || ''))}</td>`).join('')}</tr>`).join('')}</tbody>
+          </table>
+        </div>`
+      : `<pre class="card-table-fallback">${escapeHtml(mdText || (para && para.cleanText) || '')}</pre>`;
+    return `
+      <div class="card-table-block">
+        <div class="card-table-head">
+          <span class="card-table-label">结构化数据表格${rows.length ? `（${rows.length} 行 × ${headers.length} 列）` : ''}</span>
+          <div class="card-table-tools">
+            <button class="btn-table-ask" data-para-id="${para.id}" type="button" title="结合上下文解读这张表的核心指标与结论">AI 解读表格</button>
+            <button class="btn-table-copy-md" data-para-id="${para.id}" type="button" title="复制为 Markdown 表格">复制 Markdown</button>
+          </div>
+        </div>
+        ${tableBodyHtml}
+      </div>
+    `;
+  }
+
+  /** 将算法伪代码段落渲染为等宽代码块卡片。 */
+  function renderCardAlgorithmHtml(para) {
+    const code = String((para && para.cleanText) || '').trim();
+    return `
+      <div class="card-algo-block">
+        <div class="card-algo-head">
+          <span class="card-algo-label">算法伪代码</span>
+          <div class="card-algo-tools">
+            <button class="btn-algo-ask" data-para-id="${para.id}" type="button" title="逐行梳理该算法的输入、输出与核心步骤">AI 讲解算法</button>
+            <button class="btn-algo-copy" data-para-id="${para.id}" type="button" title="复制伪代码原文">复制伪代码</button>
+          </div>
+        </div>
+        <pre class="algo-code-block">${escapeHtml(code)}</pre>
+      </div>
+    `;
+  }
+
+  /** 将作者、机构、邮箱等学术元信息渲染为清爽只读卡片（默认不送翻，避免"照搬人名"误报失败）。 */
+  function renderCardMetadataHtml(para) {
+    const text = String((para && para.cleanText) || '').trim();
+    return `
+      <div class="card-metadata-block">
+        <div class="card-metadata-head">
+          <span class="card-metadata-label">作者与机构元信息（默认保留原文）</span>
+          <div class="card-metadata-tools">
+            <button class="btn-meta-locate" data-para-id="${para.id}" type="button" title="在左侧原件中定位">定位</button>
+            <button class="btn-meta-copy" data-para-id="${para.id}" type="button" title="复制作者/机构原文">复制</button>
+          </div>
+        </div>
+        <div class="card-metadata-body">${escapeHtml(text)}</div>
       </div>
     `;
   }
@@ -10203,7 +10456,7 @@
           <div class="sent-num">${idx + 1}</div>
           <div class="sent-content">
             <div class="sent-zh">${renderZhWithMath(zh, para)}</div>
-            <div class="sent-en">${renderParaEnHtml(sent.text, para)}</div>
+            <div class="sent-en">${renderParaEnHtml(sent.text, para, sent.startIdx)}</div>
           </div>
           <div class="sent-row-actions">
             <button class="btn-row-ai" data-sent-idx="${idx}" title="针对此句向 AI 提问">AI</button>
@@ -10222,8 +10475,44 @@
       dom.transListContainer.innerHTML = `
         <div class="empty-state">
           <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
-          <p>当前页面没有检测到可提取的文字段落。</p>
+          <p>当前页面没有检测到可提取的文字段落（可能是扫描页、整页图片或纯图页）。</p>
+          <div class="empty-state-actions">
+            <button type="button" class="btn-empty-vlm-ocr" id="btnEmptyVlmOcr" title="截取当前页图像并调用多模态视觉模型提取文字或讲解">调用多模态视觉识别当前页</button>
+            <button type="button" class="btn-empty-snip-mode" id="btnEmptySnipMode" title="进入框选识别模式，手动框选公式、表格或文字">框选区域识别</button>
+          </div>
         </div>`;
+      const vlmEmptyBtn = document.getElementById('btnEmptyVlmOcr');
+      if (vlmEmptyBtn) {
+        vlmEmptyBtn.addEventListener('click', async () => {
+          vlmEmptyBtn.disabled = true;
+          vlmEmptyBtn.textContent = '正在截取页面...';
+          try {
+            const shot = await capturePageImage(pageNum);
+            if (!shot || !shot.dataUrl) {
+              showReaderToast('当前页面图像尚未就绪，请稍候再试', 'warn');
+              return;
+            }
+            openAiAssistantModal({
+              selectedText: `第 ${pageNum} 页全页图像（无文本层扫描页）`,
+              contextText: '',
+              page: pageNum,
+              images: [shot.dataUrl],
+              noteType: '疑难待查'
+            });
+          } finally {
+            vlmEmptyBtn.disabled = false;
+            vlmEmptyBtn.textContent = '调用多模态视觉识别当前页';
+          }
+        });
+      }
+      const snipEmptyBtn = document.getElementById('btnEmptySnipMode');
+      if (snipEmptyBtn) {
+        snipEmptyBtn.addEventListener('click', () => {
+          const toolBtn = document.getElementById('snipToolBtn');
+          if (toolBtn) toolBtn.click();
+          else showReaderToast('请点击顶部工具栏「框选识别」按钮框选目标区域', 'info');
+        });
+      }
       return;
     }
 
@@ -10235,6 +10524,8 @@
       heading: '<span class="para-type-tag type-heading">核心章节</span>',
       caption: '<span class="para-type-tag type-caption">图表说明</span>',
       'figure-label': '<span class="para-type-tag type-caption">图形标签</span>',
+      table: '<span class="para-type-tag type-table">数据表格</span>',
+      algorithm: '<span class="para-type-tag type-algorithm">算法伪代码</span>',
       footnote: '<span class="para-type-tag type-metadata">页面脚注</span>',
       metadata: '<span class="para-type-tag type-metadata">学术元信息</span>',
       body: '<span class="para-type-tag type-body">正文</span>'
@@ -10242,7 +10533,7 @@
 
     // 图表内部标签（轴标签、图例、子图编号）不送翻译：
     // 模型只会把符号原样吐回来，既没有信息量，还会触发"照搬原文"的假报错。
-    const isFigureLabelPara = para => para && (para.type === 'figure-label' || para.type === 'noise');
+    const isFigureLabelPara = para => para && (((para.type === 'figure-label') && !para.algorithm) || para.type === 'noise');
     /*
      * 装饰性碎片：只有制表符/控制符/括号装饰，没有任何字母或数字（如 `︷ ︸︸ ︷`、`}`）。
      * 它们是公式/图表的排版残片，既不是正文也没有可翻译内容；不拦掉就会变成一张张空卡片。
@@ -10254,8 +10545,8 @@
 
     // 纯公式/符号段落也一起跳过（判据见 isFormulaLikePara）：
     // 它们是"公式行"不是散文，送翻译只会拿回原文，然后被质量校验判成"疑似未翻译"弹红框。
-    // 例外：视觉模型给了 LaTeX 的（type=formula）要**生成卡片**——卡片里渲染真公式。
-    const hasLatex = p => !!(p && p.visionLatex);
+    // 例外：视觉模型/本地模型给了 LaTeX 的（type=formula）要**生成卡片**——卡片里渲染真公式。
+    const hasLatex = p => !!getCanonicalBlockLatex(p);
     /*
      * 【公式卡片的第二条门槛：版面裁图】
      * 有些公式段的 localMath 是垃圾（Xu 2020 p4 式(5): `\parallel^{\parallel\parallel\parallel 2}`），
@@ -10264,19 +10555,21 @@
     const canCropFormula = p => formulaAsImageAllowed && !!(p && p.type === 'formula');
     const showFormulaCard = p => hasLatex(p) || canCropFormula(p);
     const skippedFormula = paragraphs.filter(
-      p => !isFigureLabelPara(p) && !isDecorativePara(p) &&
+      p => p && p.type !== 'table' && !p.algorithm &&
+        !isFigureLabelPara(p) && !isDecorativePara(p) &&
         (isFormulaLikePara(p) || isFormulaResiduePara(p)) && !showFormulaCard(p)
     );
 
     // 这些段落**连卡片都不生成**。
-    // 否则第 6 页那类以表格为主的页面会变成一张满屏数字的"未翻译"卡片墙，
+    // 否则第 6 页那类以图表为主的页面会变成一张满屏数字的"未翻译"卡片墙，
     // 而且它们本来就不该出现在对照翻译视图里。
     const skippedFigure = paragraphs.filter(p => isFigureLabelPara(p) || isDecorativePara(p));
     const translatableParas = paragraphs.filter(
-      p => !isFigureLabelPara(p) && !isDecorativePara(p) &&
+      p => (p && (p.type === 'table' || !!p.algorithm)) ||
+        (!isFigureLabelPara(p) && !isDecorativePara(p) &&
         // 公式段本身要出公式卡片，不能被"公式碎片"翻译拦截误伤
         (p.type === 'formula' || !isFormulaResiduePara(p)) &&
-        (!isFormulaLikePara(p) || showFormulaCard(p))
+        (!isFormulaLikePara(p) || showFormulaCard(p)))
     );
 
     if (translatableParas.length === 0) {
@@ -10332,10 +10625,10 @@
       card.setAttribute('data-para-id', para.id);
 
       let metaLabel = '';
-      if (para.type === 'body') {
+      if (para.type === 'body' && !para.algorithm) {
         metaLabel = `<span class="para-index-tag">正文 第 ${para.bodyIndex || (para.id + 1)} 段</span>`;
       }
-      const typeTag = typeBadgeMap[para.type] || '';
+      const typeTag = para.algorithm ? typeBadgeMap.algorithm : (typeBadgeMap[para.type] || '');
       /*
        * 跨页续接标记。
        *
@@ -10374,11 +10667,17 @@
         <!-- 模式 A: 逐句双语精读对照模式 (默认推荐，精准对齐) -->
         <div class="trans-sentence-pairs" id="sentencePairs_${pageNum}_${para.id}">
           ${
-            isFigureLabelPara(para)
-              ? renderFigureLabelNoticeHtml(para)
-              : para.type === 'formula' && (hasLatex(para) || canCropFormula(para))
-                ? renderCardFormulaHtml(para)
-                : renderSentencePairsHtml(para, cachedTrans, cachedSentences)
+            para.type === 'table'
+              ? renderCardTableHtml(para)
+              : para.algorithm
+                ? renderCardAlgorithmHtml(para)
+                : para.type === 'metadata'
+                  ? renderCardMetadataHtml(para)
+                  : isFigureLabelPara(para)
+                    ? renderFigureLabelNoticeHtml(para)
+                    : para.type === 'formula' && (hasLatex(para) || canCropFormula(para))
+                      ? renderCardFormulaHtml(para)
+                      : renderSentencePairsHtml(para, cachedTrans, cachedSentences)
           }
         </div>
 
@@ -10413,9 +10712,11 @@
               ${
                 isFigureLabelPara(para)
                   ? `<div class="trans-skip-note">图表内部标签，未翻译</div>`
-                  : cachedTrans
-                    ? formatTranslatedParagraph(cachedTrans, para)
-                    : `
+                  : para.type === 'metadata' && !cachedTrans
+                    ? `<div class="trans-skip-note">作者/机构元信息，保留原文（无需翻译）</div>`
+                    : cachedTrans
+                      ? formatTranslatedParagraph(cachedTrans, para)
+                      : `
                 <div class="trans-skeleton-box active-loading">
                   <div class="skeleton-shimmer-line text-line"></div>
                   <div class="skeleton-shimmer-line text-line short"></div>
@@ -10660,11 +10961,11 @@
         btnAi.addEventListener('click', (e) => {
           e.stopPropagation();
           // 公式段落的提问默认就聚焦公式本身：问题模板换成"逐符号 + 小例子"，
-          // 并显式交出 focusPara，让 collectFocusMath 取到规范 LaTeX（visionLatex）。
-          const isFormulaPara = para.type === 'formula' || !!String(para.visionLatex || '').trim();
+          // 并显式交出 focusPara，让 collectFocusMath 取到规范 LaTeX（modelLatex || visionLatex）。
+          const isFormulaPara = para.type === 'formula' || !!getCanonicalBlockLatex(para);
           openAiAssistantModal({
-            selectedText: para.cleanText.slice(0, 240),
-            contextText: para.cleanText,
+            selectedText: (para.tableMarkdown || para.cleanText || '').slice(0, 600),
+            contextText: para.tableMarkdown || para.cleanText,
             page: pageNum,
             focusPara: para,
             noteType: isFormulaPara ? '公式' : '疑难待查'
@@ -10699,7 +11000,7 @@
       if (btnFluidRetrans) btnFluidRetrans.addEventListener('click', (e) => { e.stopPropagation(); retransFn(btnFluidRetrans); });
 
       // 绑定卡片内重试按钮委托
-      card.addEventListener('click', (e) => {
+      card.addEventListener('click', async (e) => {
         const retryBtn = e.target.closest('.btn-retry-trans');
         if (retryBtn) {
           e.stopPropagation();
@@ -10707,19 +11008,23 @@
         }
 
         /*
-         * 公式卡片上的两个按钮：都围绕"这条公式本身"。
-         * · 讲透这条公式 → 带着**规范 LaTeX** 问 AI（focusPara 让 collectFocusMath 拿得到 visionLatex），
-         *   并把"逐符号 + 小例子"的模板问题预填进输入框；
-         * · 复制 LaTeX → 读者要拿去别处（笔记、LaTeX 编辑器、搜索引擎）才是真需求。
+         * 公式卡片上的按钮：围绕"这条公式本身"。
+         * · 讲透这条公式 → 带着**规范 LaTeX** 问 AI（focusPara 让 collectFocusMath 拿得到 modelLatex / visionLatex）；
+         * · VLM 识别 → 若自动裁图未开启则现场现裁一次原图，送 VLM 精校 LaTeX；
+         * · 复制 LaTeX → 复制规范 LaTeX 源码。
          */
         const askBtn = e.target.closest('.btn-formula-ask');
         if (askBtn) {
           e.stopPropagation();
           const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
           const imgEl = card.querySelector('img.formula-crop-img');
-          const imgUrl = target._lastCropDataUrl || (imgEl && imgEl.src ? imgEl.src : '');
+          let imgUrl = target._lastCropDataUrl || (imgEl && imgEl.src ? imgEl.src : '');
+          if (!imgUrl && visionConfigured) {
+            imgUrl = await ensureParaFormulaCropDataUrl(pageNum, target);
+          }
+          const canon = getCanonicalBlockLatex(target);
           openAiAssistantModal({
-            selectedText: `${target.visionLatex || target.cleanText || ''}`,
+            selectedText: `${canon || target.cleanText || ''}`,
             contextText: target.cleanText || '',
             page: pageNum,
             focusPara: target,
@@ -10733,9 +11038,12 @@
           e.stopPropagation();
           const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
           const imgEl = card.querySelector('img.formula-crop-img');
-          const imgUrl = target._lastCropDataUrl || (imgEl && imgEl.src ? imgEl.src : '');
+          let imgUrl = target._lastCropDataUrl || (imgEl && imgEl.src ? imgEl.src : '');
           if (!imgUrl) {
-            showReaderToast('公式原图尚未裁切就绪，请稍候再试或使用顶部「框选识别」', 'warn');
+            imgUrl = await ensureParaFormulaCropDataUrl(pageNum, target);
+          }
+          if (!imgUrl) {
+            showReaderToast('公式原图裁切失败，请使用顶部「框选识别」手动框选', 'warn');
             return;
           }
           const reqId = `fcard_ocr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -10747,7 +11055,7 @@
             requestId: reqId,
             mode: 'latex',
             imageDataUrl: imgUrl,
-            localHintLatex: target.visionLatex || '',
+            localHintLatex: getCanonicalBlockLatex(target),
             page: pageNum,
             paraIndex: target.id
           });
@@ -10757,7 +11065,7 @@
         if (copyLatexBtn) {
           e.stopPropagation();
           const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
-          const tex = copyLatexBtn.getAttribute('data-latex') || target.visionLatex || '';
+          const tex = copyLatexBtn.getAttribute('data-latex') || getCanonicalBlockLatex(target);
           if (tex) {
             navigator.clipboard
               .writeText(tex)
@@ -10766,6 +11074,80 @@
           } else {
             showReaderToast('此公式尚未提取可复制的 LaTeX', 'info');
           }
+          return;
+        }
+        const copyTableMdBtn = e.target.closest('.btn-table-copy-md');
+        if (copyTableMdBtn) {
+          e.stopPropagation();
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          const md = String(target.tableMarkdown || target.cleanText || '').trim();
+          if (md) {
+            navigator.clipboard
+              .writeText(md)
+              .then(() => showReaderToast('已复制 Markdown 表格'))
+              .catch(() => showReaderToast('复制失败，请手动复制'));
+          }
+          return;
+        }
+        const askTableBtn = e.target.closest('.btn-table-ask');
+        if (askTableBtn) {
+          e.stopPropagation();
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          const md = String(target.tableMarkdown || target.cleanText || '').trim();
+          openAiAssistantModal({
+            selectedText: md.slice(0, 1200),
+            contextText: md,
+            page: pageNum,
+            focusPara: target,
+            noteType: '疑难待查'
+          });
+          return;
+        }
+        const copyAlgoBtn = e.target.closest('.btn-algo-copy');
+        if (copyAlgoBtn) {
+          e.stopPropagation();
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          const code = String(target.cleanText || '').trim();
+          if (code) {
+            navigator.clipboard
+              .writeText(code)
+              .then(() => showReaderToast('已复制算法伪代码'))
+              .catch(() => showReaderToast('复制失败，请手动复制'));
+          }
+          return;
+        }
+        const askAlgoBtn = e.target.closest('.btn-algo-ask');
+        if (askAlgoBtn) {
+          e.stopPropagation();
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          const code = String(target.cleanText || '').trim();
+          openAiAssistantModal({
+            selectedText: code.slice(0, 1200),
+            contextText: code,
+            page: pageNum,
+            focusPara: target,
+            noteType: '疑难待查'
+          });
+          return;
+        }
+        const copyMetaBtn = e.target.closest('.btn-meta-copy');
+        if (copyMetaBtn) {
+          e.stopPropagation();
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          const metaText = String(target.cleanText || '').trim();
+          if (metaText) {
+            navigator.clipboard
+              .writeText(metaText)
+              .then(() => showReaderToast('已复制作者与机构信息'))
+              .catch(() => showReaderToast('复制失败，请手动复制'));
+          }
+          return;
+        }
+        const locateMetaBtn = e.target.closest('.btn-meta-locate');
+        if (locateMetaBtn) {
+          e.stopPropagation();
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          focusParagraphOnPdf(pageNum, target);
           return;
         }
       });
@@ -11110,12 +11492,19 @@
      * 这里先挡掉，并给用户一个明确的"未翻译"说明。
      */
     const translateText = String(para.cleanText || '').trim();
-    if (!translateText || isFormulaLikePara(para) || isFormulaResiduePara(para)) {
+    if (!translateText || para.type === 'table' || para.algorithm || (para.type === 'metadata' && !force) || isFormulaLikePara(para) || isFormulaResiduePara(para)) {
       translationRetryCount.delete(getParaCacheKey(pageNum, para));
-      const skipHtml = `<div class="trans-skip-note">公式/符号片段，未翻译</div>`;
+      const skipMsg = para.type === 'table'
+        ? '结构化表格内容，已按表格渲染（无需翻译）'
+        : para.algorithm
+          ? '算法伪代码内容，已按代码块展示（无需翻译）'
+          : para.type === 'metadata'
+            ? '作者/机构元信息，保留原文（无需翻译）'
+            : '公式/符号片段，未翻译';
+      const skipHtml = `<div class="trans-skip-note">${skipMsg}</div>`;
       const pairsEl = document.getElementById(`sentencePairs_${pageNum}_${para.id}`);
       const textEl = document.getElementById(`transText_${pageNum}_${para.id}`);
-      if (pairsEl) pairsEl.innerHTML = skipHtml;
+      if (pairsEl && para.type !== 'table' && !para.algorithm && para.type !== 'metadata') pairsEl.innerHTML = skipHtml;
       if (textEl) textEl.innerHTML = skipHtml;
       if (typeof window._academicTransNext === 'function') window._academicTransNext();
       return;
@@ -11323,6 +11712,19 @@
           const textEl = document.getElementById(`transText_${page}_${paraIndex}`);
           if (pairsEl) pairsEl.innerHTML = skipHtml;
           if (textEl) textEl.innerHTML = skipHtml;
+          return;
+        }
+        if (/疑似照搬原文|疑似未翻译/.test(errorText || '') && isProperNounOrRefPara(para)) {
+          const origHtml = escapeHtml(String(para.cleanText || '').trim());
+          const softHtml = `
+            <div class="trans-soft-preserved">
+              <div class="trans-skip-note">保留原文（作者 / 机构 / 文献条目等专有信息） <button class="btn-retry-trans btn-retry-inline" data-para-id="${para.id}" type="button">仍要翻译</button></div>
+              <div class="sent-en">${origHtml}</div>
+            </div>`;
+          const pairsEl = document.getElementById(`sentencePairs_${page}_${paraIndex}`);
+          const textEl = document.getElementById(`transText_${page}_${paraIndex}`);
+          if (pairsEl) pairsEl.innerHTML = softHtml;
+          if (textEl) textEl.innerHTML = softHtml;
           return;
         }
         const errorHtml = `
@@ -14558,7 +14960,9 @@
     if (!currentParagraphs || currentParagraphs.length === 0) return;
     vscode.postMessage({ type: 'showInfo', message: `正在使用大模型并行翻译第 ${currentPage} 页所有段落...` });
     currentParagraphs.forEach((para) => {
-      triggerParagraphTranslate(currentPage, para, false);
+      if (!isUntranslatablePara(para) && !isFormulaLikePara(para)) {
+        triggerParagraphTranslate(currentPage, para, false);
+      }
     });
   });
 
@@ -14571,7 +14975,9 @@
     if (!currentParagraphs || currentParagraphs.length === 0) return;
     vscode.postMessage({ type: 'showInfo', message: `正在重新翻译第 ${currentPage} 页所有段落...` });
     currentParagraphs.forEach((para) => {
-      triggerParagraphTranslate(currentPage, para, true);
+      if (!isUntranslatablePara(para) && !isFormulaLikePara(para)) {
+        triggerParagraphTranslate(currentPage, para, true);
+      }
     });
   });
 
@@ -14895,14 +15301,14 @@ let aiPresetQuestion = '';
    * 绝不能因为我们主动改了渲染方式，让用户看到报错红字（那是把体验改坏了）。
    * KaTeX 没加载时一律返回 false：没有渲染器就别改样式。
    */
-  function canRenderMath(tex) {
+  function canRenderMath(tex, displayMode) {
     const src = decodeMathEntities(tex).trim();
     if (!src) return false;
     const katex = typeof window !== 'undefined' ? window.katex : undefined;
     if (!katex || typeof katex.renderToString !== 'function') return false;
     try {
       katex.renderToString(src, {
-        displayMode: false,
+        displayMode: !!displayMode,
         throwOnError: true,
         strict: false,
         trust: false,
@@ -15902,6 +16308,7 @@ let aiPresetQuestion = '';
       const t = String(l == null ? '' : l).trim();
       if (t && !out.includes(t)) out.push(t);
     };
+    push(para.modelLatex);
     push(para.visionLatex);
     const sel = String(selectedText || '').trim();
     const wholePara = !sel || sel === String(para.cleanText || '').trim();

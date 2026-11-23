@@ -26,8 +26,10 @@ import {
   findInlineMathSubstrings,
   reconstructMath2D,
   resolveInlineMathPlaceholders,
+  sanitizeMathLatex,
 } from '../core/math/mathEngine2D';
 import {
+  isProtectedCompoundHyphen,
   solveAcademicPageLayout,
   splitSentencesBilingual,
   TextBufferBuilder,
@@ -44,6 +46,24 @@ function escapeHtml(s: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function safeRenderInlineKatex(
+  tok: Pick<InlineMathToken, 'id' | 'latex' | 'rawText'>,
+  renderKatexInline: (latex: string) => string
+): string {
+  const cleanTex = sanitizeMathLatex(tok.latex || '');
+  if (cleanTex) {
+    try {
+      const out = renderKatexInline(cleanTex);
+      if (out && !/katex-error/i.test(out)) {
+        return `<span class="local-math v2-inline-math" data-math-id="${escapeHtml(tok.id)}" title="${escapeHtml(cleanTex)}">${out}</span>`;
+      }
+    } catch {
+      /* fallback safely to escaped raw text */
+    }
+  }
+  return `<span class="local-math v2-inline-math v2-inline-math-fallback" data-math-id="${escapeHtml(tok.id)}" title="${escapeHtml(cleanTex || tok.rawText)}">${escapeHtml(tok.rawText)}</span>`;
 }
 
 /**
@@ -76,8 +96,7 @@ export function renderSentenceEnWithMathTokens(
     if (relStart > relCursor) {
       html += escapeHtml(sentText.slice(relCursor, relStart));
     }
-    const rendered = renderKatexInline(tok.latex);
-    html += `<span class="local-math v2-inline-math" data-math-id="${escapeHtml(tok.id)}" title="${escapeHtml(tok.latex)}">${rendered}</span>`;
+    html += safeRenderInlineKatex(tok, renderKatexInline);
     relCursor = relEnd;
   }
 
@@ -109,10 +128,7 @@ export function renderZhWithMathTokens(
   const renderedMap: string[] = [];
   const withSentinels = resolveInlineMathPlaceholders(zhText, tokens, (tok: InlineMathToken) => {
     const idx = renderedMap.length;
-    const katexHtml = renderKatexInline(tok.latex);
-    renderedMap.push(
-      `<span class="local-math v2-inline-math" data-math-id="${escapeHtml(tok.id)}" title="${escapeHtml(tok.latex)}">${katexHtml}</span>`
-    );
+    renderedMap.push(safeRenderInlineKatex(tok, renderKatexInline));
     return `AGYMATHSENTINEL${idx}END`;
   });
 
@@ -308,6 +324,7 @@ export const AcademicV2 = {
   extractRawPageVectors,
   classifyPageVectors,
   reconstructMath2D,
+  sanitizeMathLatex,
   evaluateDisplayFormulaLine,
   computeFormulaCropBox,
   findInlineMathSubstrings,
@@ -316,6 +333,7 @@ export const AcademicV2 = {
   restorePlaceholdersToMarkdownLatex,
   solveAcademicPageLayout,
   splitSentencesBilingual,
+  isProtectedCompoundHyphen,
   TextBufferBuilder,
   renderSentenceEnWithMathTokens,
   renderZhWithMathTokens,
