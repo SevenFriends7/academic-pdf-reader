@@ -819,6 +819,525 @@ console.log('\n[8b] Batch 8 Continued — Real PDF Audits (AOT, cycle, STM)');
         stm7.paras.some(p => p.type === 'body' && p.cleanText.startsWith('Fig. 4 shows')) &&
         stm7.paras.some(p => p.type === 'heading' && p.cleanText.includes('4.3. Qualitative Results'))
       );
+
+      // ---------------------------------------------------------------------------
+      // 10. Batch 10 — Smart Chart/Table Unification & AI Chart Explanation Cards
+      // ---------------------------------------------------------------------------
+      console.log('\n[10] Batch 10 — Smart Chart/Table Unification & AI Chart Explanation Cards');
+
+      // 10a. Caption parsing for English, Chinese, Extended Data, Supplementary, Dual captions
+      const cap1 = layoutMod.parseChartCaptionInfo('Figure 2: Overview of our framework.');
+      const cap2 = layoutMod.parseChartCaptionInfo('Table 3: Ablation study. Table 4: Comparison.');
+      const cap3 = layoutMod.parseChartCaptionInfo('Extended Data Fig. S1: Additional curves.');
+      const cap4 = layoutMod.parseChartCaptionInfo('表 2：各方法在基准上的精度对比');
+      check('parseChartCaptionInfo classifies Figure/Table/Extended Data/Chinese/Dual captions',
+        cap1?.kind === 'figure' && cap1.label === 'Figure 2' &&
+        cap2?.kind === 'table' && cap2.label === 'Table 3 / Table 4' &&
+        cap3?.kind === 'figure' && /Extended Data Fig\.\s*S1/i.test(cap3.label) &&
+        cap4?.kind === 'table' && cap4.label === '表 2',
+        JSON.stringify([cap1, cap2, cap3, cap4])
+      );
+
+      // 10b. Bitmap figure image extraction & false-table veto
+      const fakeImgOps = { save: 10, restore: 11, transform: 12, moveTo: 13, lineTo: 14, rectangle: 19, constructPath: 91, paintImageXObject: 85, paintFormXObjectBegin: 74, paintFormXObjectEnd: 75 };
+      const fakeOpList = {
+        fnArray: [10, 12, 85, 11],
+        argsArray: [[], [200, 0, 0, 140, 100, 420], ['img0'], []],
+      };
+      const extVec = vecMod.extractRawPageVectors(fakeOpList, fakeImgOps, 612, 792);
+      check('extractRawPageVectors extracts embedded bitmap image bounding box',
+        Array.isArray(extVec.images) && extVec.images.length === 1 &&
+        extVec.images[0].x === 100 && extVec.images[0].y === 420 && extVec.images[0].w === 200 && extVec.images[0].h === 140,
+        JSON.stringify(extVec.images)
+      );
+
+      const figWithImgLines = [
+        { x1: 80, x2: 320, y: 560, thickness: 1 },
+        { x1: 80, x2: 320, y: 520, thickness: 1 },
+        { x1: 80, x2: 320, y: 420, thickness: 1 },
+      ];
+      const figWithImgGlyphs = [
+        mkGlyph('A', 90, 540, 9), mkGlyph('10', 180, 540, 9), mkGlyph('20', 260, 540, 9),
+        mkGlyph('B', 90, 480, 9), mkGlyph('30', 180, 480, 9), mkGlyph('40', 260, 480, 9),
+        mkGlyph('C', 90, 440, 9), mkGlyph('50', 180, 440, 9), mkGlyph('60', 260, 440, 9),
+      ];
+      const vetoedCls = vecMod.classifyPageVectors(
+        { hLines: figWithImgLines, vLines: [], rects: [], images: [{ x: 100, y: 430, w: 200, h: 120 }] },
+        figWithImgGlyphs,
+        612,
+        792,
+        10
+      );
+      check('Bitmap figure overlapping ruled box without Table caption is vetoed as table',
+        vetoedCls.tableRegions.length === 0,
+        `tableRegions=${vetoedCls.tableRegions.length}`
+      );
+
+      // 10c. Real-PDF unification checks (AOT p7, STM p1/p6, cycle p7)
+      const aot7TableCards = aot7.paras.filter(p => p.chartMeta && p.chartMeta.absorbedIntoParaId === undefined);
+      const aot7Absorbed = aot7.paras.filter(p => p.chartMeta && p.chartMeta.absorbedIntoParaId !== undefined);
+      check('AOT p7 merges Table 1 caption + sub-title + both split sub-tables into 1 unified chart card',
+        aot7TableCards.length === 1 &&
+        aot7TableCards[0].chartMeta.label === 'Table 1' &&
+        (aot7TableCards[0].chartMeta.absorbedTableIds || []).length === 2 &&
+        aot7Absorbed.length === 3,
+        JSON.stringify({ cards: aot7TableCards.length, absorbed: aot7Absorbed.length, ids: aot7TableCards[0]?.chartMeta?.absorbedTableIds })
+      );
+
+      const stm6TableCards = stm6.paras.filter(p => p.chartMeta && p.chartMeta.absorbedIntoParaId === undefined);
+      const stm6Absorbed = stm6.paras.filter(p => p.chartMeta && p.chartMeta.absorbedIntoParaId !== undefined);
+      check('STM p6 unifies 3 tables + 3 captions into exactly 3 table cards (0 orphan tables)',
+        stm6TableCards.length === 3 && stm6Absorbed.length === 3 &&
+        stm6TableCards.every(c => (c.chartMeta.absorbedTableIds || []).length === 1),
+        JSON.stringify(stm6TableCards.map(c => c.chartMeta.label))
+      );
+
+      const stm1FigCard = stm1.paras.find(p => p.chartMeta && p.chartMeta.kind === 'figure' && p.chartMeta.absorbedIntoParaId === undefined);
+      check('STM p1 Figure 1 extracts full bitmap cropRect & absorbs internal diagram label',
+        Boolean(stm1FigCard && stm1FigCard.chartMeta.cropRect && stm1FigCard.chartMeta.cropRect.y0 < 240 &&
+          (stm1FigCard.chartMeta.figureLabels || []).some(l => l.includes('First'))),
+        JSON.stringify(stm1FigCard && { crop: stm1FigCard.chartMeta.cropRect, labels: stm1FigCard.chartMeta.figureLabels })
+      );
+
+      const cyc7 = await solveReal(cycPath, 7);
+      const cyc7Cards = cyc7.paras.filter(p => p.chartMeta && p.chartMeta.absorbedIntoParaId === undefined);
+      check('cycle p7 merges dual-caption Table 3 / Table 4 and Table 5 cleanly into 2 cards',
+        cyc7Cards.length === 2 && cyc7Cards.some(c => c.chartMeta.label === 'Table 3 / Table 4' && (c.chartMeta.absorbedTableIds || []).length === 2),
+        JSON.stringify(cyc7Cards.map(c => ({ label: c.chartMeta.label, absorbed: c.chartMeta.absorbedTableIds })))
+      );
+
+      // 10d. Backend Chart Prompt Quality (concise, natural, non-template, forbids raw table copy)
+      const tblPrompt = translatorMod.buildChartExplainPrompt(
+        { kind: 'table', label: 'Table 1', captionText: 'Table 1: Quantitative results on DAVIS.', tableMarkdown: '| Method | J&F |\n| --- | --- |\n| Ours | 85.4 |', page: 7 },
+        true,
+        '简体中文'
+      );
+      const figPrompt = translatorMod.buildChartExplainPrompt(
+        { kind: 'figure', label: 'Figure 2', captionText: 'Figure 2: Architecture overview.', figureLabels: ['Encoder', 'Decoder', '(a) Overview'], page: 4 },
+        true,
+        '简体中文'
+      );
+      check('buildChartExplainPrompt is natural, concise, non-template and forbids raw table copy',
+        tblPrompt.systemInstruction.includes('不要把原表整张照抄成大表格') &&
+        tblPrompt.systemInstruction.includes('不必套用死板的分节模板') &&
+        !tblPrompt.systemInstruction.includes('### 核心目的与结论') &&
+        tblPrompt.userPrompt.includes('Table 1') &&
+        figPrompt.systemInstruction.includes('图面内容与图注') &&
+        figPrompt.userPrompt.includes('以图片为准') &&
+        figPrompt.userPrompt.includes('Encoder')
+      );
+
+      // 10e. DeepSeek endpoint auto-resolves to deepseek-flash (V4.1 Flash) for vision
+      const visionMod = loadWithVscodeStub(compileTs('src/visionService.ts', 'verify_vision.cjs'));
+      const origGetCfg = vscodeStub.workspace.getConfiguration;
+      vscodeStub.workspace.getConfiguration = () => ({
+        get: (k, d) => ({
+          apiEndpoint: 'https://api.deepseek.com/v1',
+          apiKey: 'sk-test-ds',
+          modelName: 'deepseek-chat',
+          aiModel: '',
+          visionApiEndpoint: '',
+          visionApiKey: '',
+          visionModel: ''
+        })[k] ?? d
+      });
+      const dsVision = visionMod.resolveVisionProviderConfig();
+      vscodeStub.workspace.getConfiguration = origGetCfg;
+      check('DeepSeek endpoint automatically resolves vision/chart model to deepseek-flash (V4.1 Flash)',
+        dsVision.isConfigured === true && dsVision.model === 'deepseek-flash',
+        JSON.stringify({ ok: dsVision.isConfigured, model: dsVision.model })
+      );
+
+      // 10f. PageArchive & PdfExport preserve & export chartExplanation
+      const mergedChartArch = archiveMod.mergeArchivedParagraphs(
+        [{ id: 0, type: 'caption', cleanText: 'Table 1: Test', chartExplanation: 'Ours 在基准上提升 +4.2%', chartLabel: 'Table 1', chartKind: 'table' }],
+        [{ id: 0, type: 'caption', cleanText: 'Table 1: Test' }]
+      );
+      check('mergeArchivedParagraphs preserves chartExplanation, chartLabel & chartKind',
+        mergedChartArch[0].chartExplanation === 'Ours 在基准上提升 +4.2%' &&
+        mergedChartArch[0].chartLabel === 'Table 1' &&
+        mergedChartArch[0].chartKind === 'table'
+      );
+
+      // 10g. Viewer UI wiring: ZERO Excel table grid & ZERO noisy "AI 智能解读" badges
+      const viewerSrc10 = fs.readFileSync(path.join(ROOT, 'media', 'viewer.js'), 'utf-8');
+      const cssSrc10 = fs.readFileSync(path.join(ROOT, 'media', 'viewer.css'), 'utf-8');
+      const providerSrc10 = fs.readFileSync(path.join(ROOT, 'src', 'pdfEditorProvider.ts'), 'utf-8');
+      const pkgJson10 = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf-8'));
+      check('Viewer removes Excel table grid & noisy AI 智能 badges while rendering chart explanation cards',
+        !viewerSrc10.includes('class="card-structured-table"') &&
+        !viewerSrc10.includes('AI 智能解读') &&
+        !viewerSrc10.includes('AI 表格解读') &&
+        !viewerSrc10.includes('AI 图表解读') &&
+        /function renderCardChartExplainHtml\(/.test(viewerSrc10) &&
+        /function triggerChartExplain\(/.test(viewerSrc10) &&
+        /type:\s*'requestChartExplain'/.test(viewerSrc10) &&
+        /case\s+'requestChartExplain':/.test(providerSrc10) &&
+        Boolean(pkgJson10.contributes.configuration.properties['academicReader.autoExplainCharts']) &&
+        /\.trans-card-chart\b/.test(cssSrc10) &&
+        /\.card-chart-explain-body\b/.test(cssSrc10) &&
+        /\.chart-region-frame\b/.test(cssSrc10)
+      );
+
+      // ---------------------------------------------------------------------------
+      // 11. Batch 11 — VLM Visual Chart Grounding, Framed Code Figure Sweep & Snake-Case Code Span Guard
+      // ---------------------------------------------------------------------------
+      console.log('\n[11] Batch 11 — VLM Visual Chart Grounding, Framed Code Figure Sweep & Snake-Case Code Span Guard');
+
+      // 11a. Local framed code-comparison figure sweep (modeled after CaP-X Page 4 Figure 2)
+      const mkPdfItem = (str, x, y, w, h, fontName) => ({
+        str,
+        width: w,
+        height: h,
+        fontName: fontName || 'F_BODY',
+        transform: [h, 0, 0, h, x, y],
+      });
+      const codeFigItems = [
+        mkPdfItem('Task: Lift the red cube', 235, 700, 140, 10, 'F_BODY'),
+        mkPdfItem('# Code block 0', 85, 670, 90, 7.5, 'F_MONO'),
+        mkPdfItem('import numpy as np', 85, 658, 105, 7.5, 'F_MONO'),
+        mkPdfItem('# Step 1: Get a suitable grasp pose for the red cube.', 85, 640, 190, 7.5, 'F_MONO'),
+        mkPdfItem('grasp_pos, grasp_quat = sample_grasp_pose("red cube")', 85, 628, 195, 7.5, 'F_MONO'),
+        mkPdfItem('# Step 2: Open the gripper to prepare for grasping.', 85, 610, 185, 7.5, 'F_MONO'),
+        mkPdfItem('open_gripper()', 85, 598, 80, 7.5, 'F_MONO'),
+        mkPdfItem('# Step 4: Close the gripper to grasp the object.', 85, 550, 180, 7.5, 'F_MONO'),
+        mkPdfItem('close_gripper()', 85, 538, 85, 7.5, 'F_MONO'),
+        mkPdfItem('# Step 5: Lift the object up.', 85, 520, 120, 7.5, 'F_MONO'),
+        mkPdfItem('High-Level', 155, 470, 50, 8.5, 'F_BODY'),
+        mkPdfItem('# 1. Get current observation', 330, 670, 120, 7.5, 'F_MONO'),
+        mkPdfItem('rgb, depth = get_observation()', 330, 658, 130, 7.5, 'F_MONO'),
+        mkPdfItem('best_grasp_world = camera_pose @ best_grasp_cam', 330, 550, 175, 7.5, 'F_MONO'),
+        mkPdfItem('Low-Level', 405, 470, 50, 8.5, 'F_BODY'),
+        mkPdfItem('Figure 2. (Left) An example of code generated by Gemini-3-Pro for completing the task using high-level primitives.', 72, 446, 468, 8.5, 'F_BODY'),
+        mkPdfItem('Pass@1 evaluates whether the agent successfully solves the robotic manipulation task within a single attempt.', 72, 405, 220, 9.5, 'F_BODY'),
+        mkPdfItem('In these tiers, human-designed abstractions are replaced by their constituent low-level primitives in Python.', 320, 405, 220, 9.5, 'F_BODY'),
+      ];
+      const codeFigSolved = layoutMod.solveAcademicPageLayout({
+        pageNum: 4,
+        items: codeFigItems,
+        spans: codeFigItems.map(() => null),
+        pageW: 612,
+        pageH: 792,
+        fontNames: { F_BODY: 'Times-Roman', F_MONO: 'Courier-Regular' },
+        rawGraphics: {
+          hLines: [],
+          vLines: [],
+          rects: [
+            { x: 75, y: 485, w: 220, h: 200 },
+            { x: 315, y: 485, w: 220, h: 200 },
+          ],
+          images: [],
+        },
+        splitBlockFormula: true,
+      });
+      const fig2Card = codeFigSolved.paras.find((p) => p.chartMeta && p.chartMeta.kind === 'figure' && p.chartMeta.absorbedIntoParaId === undefined);
+      const leakedCodeBody = codeFigSolved.paras.filter(
+        (p) => p.type === 'body' && !(p.chartMeta && p.chartMeta.absorbedIntoParaId !== undefined) && /Step 1|Code block|open_gripper|best_grasp/i.test(p.cleanText)
+      );
+      check('Framed code figure (CaP-X p4 style) sweeps full top-to-bottom cropRect with 0 leaked code body paragraphs',
+        Boolean(fig2Card && fig2Card.chartMeta.cropRect && fig2Card.chartMeta.cropRect.y0 <= 96 && fig2Card.chartMeta.cropRect.y1 >= 340 && leakedCodeBody.length === 0),
+        JSON.stringify({ crop: fig2Card && fig2Card.chartMeta.cropRect, leaked: leakedCodeBody.map((p) => p.cleanText) })
+      );
+
+      // 11b. parseVisionChartLocateResponse parses clean, fenced, 0..1, inverted & deduplicates
+      const parsedCharts1 = translatorMod.parseVisionChartLocateResponse(
+        '```json\n{"charts":[{"kind":"figure","label":"Figure 2","box":[110,95,890,565]},{"kind":"figure","label":"Fig. 2","box":[112,96,888,564]},{"kind":"table","label":"Table 1","box":[0.1,0.6,0.9,0.88]},{"kind":"figure","label":"Noise","box":[10,10,25,18]}]}\n```'
+      );
+      const parsedCharts2 = translatorMod.parseVisionChartLocateResponse(
+        '{"charts":[{"kind":"figure","label":"Figure 3","box":[880,550,120,100]}]}'
+      );
+      check('parseVisionChartLocateResponse handles fences, 0..1 scaling, inverted coords, noise filtering & IoU dedup',
+        parsedCharts1.length === 2 &&
+        parsedCharts1[0].kind === 'figure' && parsedCharts1[0].label === 'Figure 2' && parsedCharts1[0].box[1] === 95 &&
+        parsedCharts1[1].kind === 'table' && parsedCharts1[1].box[0] === 100 && parsedCharts1[1].box[3] === 880 &&
+        parsedCharts2.length === 1 && parsedCharts2[0].box[0] === 120 && parsedCharts2[0].box[1] === 100 && parsedCharts2[0].box[2] === 880 && parsedCharts2[0].box[3] === 550,
+        JSON.stringify({ parsedCharts1, parsedCharts2 })
+      );
+
+      // 11c. notesStorage parseStoredData preserves chartExplanations & visionCharts across reload
+      const osMod = require('os');
+      const storageMod = loadWithVscodeStub(compileTs('src/notesStorage.ts', 'verify_storage.cjs'));
+      const tmpStorageDir = fs.mkdtempSync(path.join(osMod.tmpdir(), 'apr-storage-'));
+      const storageMgr = new storageMod.NotesStorageManager({ globalStorageUri: { fsPath: tmpStorageDir } });
+      const fakePdfUri = { fsPath: path.join(tmpStorageDir, 'CaP-X.pdf') };
+      fs.writeFileSync(fakePdfUri.fsPath, 'PDF');
+      await storageMgr.savePaperData(fakePdfUri, {
+        pdfPath: fakePdfUri.fsPath,
+        pdfName: 'CaP-X.pdf',
+        lastOpened: Date.now(),
+        annotations: [],
+        translations: {},
+        chartExplanations: { chart3vg_4_abc: { text: '完整解读', model: 'deepseek-flash', usedVision: true, at: 123 } },
+        visionCharts: { '4': { charts: [{ kind: 'figure', label: 'Figure 2', box: [110, 95, 890, 565] }], model: 'deepseek-flash', at: 123 } }
+      });
+      const reloadedData = await storageMgr.loadPaperData(fakePdfUri);
+      fs.rmSync(tmpStorageDir, { recursive: true, force: true });
+      check('NotesStorageManager persists & reloads both chartExplanations and visionCharts',
+        Boolean(reloadedData.chartExplanations && reloadedData.chartExplanations.chart3vg_4_abc && reloadedData.chartExplanations.chart3vg_4_abc.text === '完整解读') &&
+        Boolean(reloadedData.visionCharts && reloadedData.visionCharts['4'] && reloadedData.visionCharts['4'].charts.length === 1 && reloadedData.visionCharts['4'].charts[0].label === 'Figure 2'),
+        JSON.stringify({ ce: reloadedData.chartExplanations, vc: reloadedData.visionCharts })
+      );
+
+      // 11d. Viewer applyVisionChartBoxes snapping, absorption & synthetic chart + snake_case code guard
+      const vm = require('vm');
+      const extractFn = (src, name) => {
+        const idx = src.indexOf(`function ${name}(`);
+        if (idx < 0) throw new Error(`Function ${name} not found in viewer.js`);
+        let depth = 0;
+        let started = false;
+        for (let i = idx; i < src.length; i++) {
+          if (src[i] === '{') { depth++; started = true; }
+          else if (src[i] === '}') {
+            depth--;
+            if (started && depth === 0) return src.slice(idx, i + 1);
+          }
+        }
+        throw new Error(`Unclosed function ${name}`);
+      };
+      const viewerSandbox = {
+        pageV2SolvedCache: new Map([[4, { pageW: 612, pageH: 792 }]]),
+        getV2: () => layoutMod,
+      };
+      const viewerFnsCode = [
+        extractFn(viewerSrc10, 'isAbsorbedChartPara'),
+        extractFn(viewerSrc10, 'resolveChartMeta'),
+        extractFn(viewerSrc10, 'isChartExplainPara'),
+        extractFn(viewerSrc10, 'normalizeChartLabelKey'),
+        extractFn(viewerSrc10, 'applyVisionChartBoxes'),
+        extractFn(viewerSrc10, 'decodeMathEntities'),
+        extractFn(viewerSrc10, 'looksLikeMathCodeSpan'),
+      ].join('\n\n');
+      vm.runInNewContext(viewerFnsCode, viewerSandbox);
+
+      const testParas = [
+        { id: 0, type: 'body', cleanText: '# Code block 0\ngrasp_pos = sample_grasp_pose("red cube")', minX: 80, maxX: 280, minY: 560, maxY: 690 },
+        { id: 1, type: 'caption', cleanText: 'Figure 2. Code comparison between high-level and low-level.', minX: 72, maxX: 540, minY: 420, maxY: 455, chartMeta: { kind: 'figure', label: 'Figure 2', captionText: 'Figure 2. Code comparison.', figureLabels: [], cropRect: { x0: 70, y0: 330, x1: 542, y1: 376 } } },
+        { id: 2, type: 'body', cleanText: 'Pass@1 evaluates robotic manipulation across multiple benchmark tiers.', minX: 72, maxX: 295, minY: 220, maxY: 395 },
+      ];
+      const vApplied = viewerSandbox.applyVisionChartBoxes(
+        4,
+        testParas,
+        [
+          { kind: 'figure', label: 'Figure 2', box: [110, 95, 890, 475] },
+          { kind: 'figure', label: 'Uncaptioned Diagram', box: [550, 520, 920, 720] },
+        ],
+        { pageW: 612, pageH: 792 }
+      );
+      const fig2After = testParas.find((p) => p.id === 1);
+      const leakedAfter = testParas.find((p) => p.id === 0);
+      const proseAfter = testParas.find((p) => p.id === 2);
+      const synthAfter = testParas.find((p) => p.chartMeta && p.chartMeta.label === 'Uncaptioned Diagram');
+      check('applyVisionChartBoxes expands Figure 2 cropRect, absorbs leaked code para, preserves prose & adds uncaptioned chart',
+        vApplied.absorbedIds.includes(0) &&
+        !vApplied.absorbedIds.includes(2) &&
+        fig2After.chartMeta.visionGrounded === true &&
+        fig2After.chartMeta.cropRect.y0 <= 78 &&
+        fig2After.chartMeta.cropRect.y1 >= 372 &&
+        leakedAfter.chartMeta.absorbedIntoParaId === 1 &&
+        !proseAfter.chartMeta &&
+        Boolean(synthAfter && synthAfter.chartMeta.visionGrounded === true),
+        JSON.stringify({ vApplied, fig2Crop: fig2After.chartMeta.cropRect, leakedMeta: leakedAfter.chartMeta, hasSynth: Boolean(synthAfter) })
+      );
+
+      // 11e. looksLikeMathCodeSpan rejects snake_case code spans (including HTML-escaped quotes) while keeping real math
+      const codeSpans = [
+        'sample_grasp_pose(&quot;red cube&quot;)',
+        'open_gripper()',
+        'goto_pose(..., z_approach = 0.1)',
+        'close_gripper()',
+        'lift_pos',
+        'get_observation()',
+        'np.argmax(scores)',
+        'best_grasp_world = camera_pose @ best_grasp_cam',
+        'R.from_matrix(target_rot).as_quat()',
+      ];
+      const mathSpans = ['W_K', 'X^l W^l', 'Q ∈ R^{HW×C}', "V' = AttID(Q, K, V, Y | D)", 'x_{min}', '\\alpha_t'];
+      const badCode = codeSpans.filter((s) => viewerSandbox.looksLikeMathCodeSpan(s));
+      const badMath = mathSpans.filter((s) => !viewerSandbox.looksLikeMathCodeSpan(s));
+      check('looksLikeMathCodeSpan keeps all snake_case/API code spans as code while preserving real math spans',
+        badCode.length === 0 && badMath.length === 0 &&
+        /case\s+'requestVisionChartLocate':/.test(providerSrc10) &&
+        Boolean(pkgJson10.contributes.configuration.properties['academicReader.visionChartLocate']),
+        JSON.stringify({ badCode, badMath })
+      );
+
+      // 11f. Page-1 multi-column superscript author list (CaP-X p1 style) is NEVER classified as a data table
+      const capxP1Items = [
+        mkPdfItem('CaP-X: A Framework for Benchmarking and', 150, 710, 310, 15, 'F_BOLD'),
+        mkPdfItem('Improving Coding Agents for Robot Manipulation', 135, 690, 340, 15, 'F_BOLD'),
+        // Row 1 authors + floating superscript affiliation numbers
+        mkPdfItem('Letian Fu', 70, 640, 48, 9.5, 'F_BOLD'), mkPdfItem('*1,2', 118, 643.8, 16, 6.2, 'F_BODY'),
+        mkPdfItem('Justin Yu', 148, 640, 46, 9.5, 'F_BOLD'), mkPdfItem('*2', 194, 643.8, 10, 6.2, 'F_BODY'),
+        mkPdfItem('Karim El-Refai', 216, 640, 68, 9.5, 'F_BOLD'), mkPdfItem('*2', 284, 643.8, 10, 6.2, 'F_BODY'),
+        mkPdfItem('Ethan Kou', 306, 640, 50, 9.5, 'F_BOLD'), mkPdfItem('*2', 356, 643.8, 10, 6.2, 'F_BODY'),
+        mkPdfItem('Haoru Xue', 378, 640, 50, 9.5, 'F_BOLD'), mkPdfItem('*1,2', 428, 643.8, 16, 6.2, 'F_BODY'),
+        mkPdfItem('Huang Huang', 456, 640, 62, 9.5, 'F_BOLD'), mkPdfItem('3', 518, 643.8, 6, 6.2, 'F_BODY'),
+        // Row 2 authors + floating superscript affiliation numbers
+        mkPdfItem('Guanzhi Wang', 70, 624, 64, 9.5, 'F_BOLD'), mkPdfItem('1', 134, 627.8, 6, 6.2, 'F_BODY'),
+        mkPdfItem('Dantong Niu', 152, 624, 58, 9.5, 'F_BOLD'), mkPdfItem('1,2', 210, 627.8, 12, 6.2, 'F_BODY'),
+        mkPdfItem('Fei-Fei Li', 236, 624, 46, 9.5, 'F_BOLD'), mkPdfItem('3', 282, 627.8, 6, 6.2, 'F_BODY'),
+        mkPdfItem('Guanya Shi', 304, 624, 54, 9.5, 'F_BOLD'), mkPdfItem('4', 358, 627.8, 6, 6.2, 'F_BODY'),
+        mkPdfItem('Jiajun Wu', 378, 624, 48, 9.5, 'F_BOLD'), mkPdfItem('3', 426, 627.8, 6, 6.2, 'F_BODY'),
+        mkPdfItem('Shankar Sastry', 446, 624, 66, 9.5, 'F_BOLD'), mkPdfItem('2', 512, 627.8, 6, 6.2, 'F_BODY'),
+        // Row 3 authors
+        mkPdfItem('Ken Goldberg', 210, 608, 64, 9.5, 'F_BOLD'), mkPdfItem('†2', 274, 611.8, 10, 6.2, 'F_BODY'),
+        mkPdfItem('Linxi "Jim" Fan', 298, 608, 76, 9.5, 'F_BOLD'), mkPdfItem('†1', 374, 611.8, 10, 6.2, 'F_BODY'),
+        // Abstract below
+        mkPdfItem('Abstract', 148, 560, 44, 11, 'F_BOLD'),
+        mkPdfItem('Code-as-Policy (CaP) is a paradigm in which a language or vision-language model generates executable robot control programs.', 70, 542, 220, 9.5, 'F_BODY'),
+        mkPdfItem('Together, CaP-X provides an open-access platform for advancing embodied coding agents.', 320, 542, 220, 9.5, 'F_BODY'),
+      ];
+      const capxP1Solved = layoutMod.solveAcademicPageLayout({
+        pageNum: 1,
+        items: capxP1Items,
+        spans: capxP1Items.map(() => null),
+        pageW: 612,
+        pageH: 792,
+        fontNames: { F_BODY: 'Times-Roman', F_BOLD: 'Times-Bold' },
+        rawGraphics: {
+          hLines: [{ x1: 70, x2: 540, y: 668, thickness: 1 }],
+          vLines: [],
+          rects: [],
+          images: [],
+        },
+        splitBlockFormula: true,
+      });
+      const capxP1Tables = capxP1Solved.paras.filter((p) => p.type === 'table' || (p.chartMeta && p.chartMeta.kind === 'table'));
+      const capxP1Meta = capxP1Solved.paras.filter((p) => p.type === 'metadata');
+      check('Page-1 multi-column superscript author list (CaP-X p1 style) becomes metadata and NEVER a data table',
+        capxP1Tables.length === 0 && capxP1Meta.some((p) => p.cleanText.includes('Letian Fu')),
+        JSON.stringify({ tables: capxP1Tables.map((p) => p.cleanText), meta: capxP1Meta.map((p) => p.cleanText) })
+      );
+
+      // 11g. retryTransientLlm automatically retries HTTP 503 server error and succeeds
+      const llmMod = loadWithVscodeStub(compileTs('src/llmClient.ts', 'verify_llm.cjs'));
+      let retryTries = 0;
+      const retryRes = await translatorMod.retryTransientLlm(
+        async () => {
+          retryTries++;
+          if (retryTries < 2) {
+            throw new llmMod.LlmError({ kind: 'server', status: 503, model: 'deepseek-flash', apiMessage: 'HTTP 503' });
+          }
+          return 'ok-after-503';
+        },
+        { maxRetries: 2, delaysMs: [10, 10] }
+      );
+      check('retryTransientLlm automatically retries transient HTTP 503 and recovers cleanly',
+        retryRes === 'ok-after-503' && retryTries === 2,
+        JSON.stringify({ retryRes, retryTries })
+      );
+
+      // ---------------------------------------------------------------------------
+      // 12. Batch 12 — Author-Year References / URLs & Table Bottom-Row / Gutter Snapping (v2.1.0)
+      // ---------------------------------------------------------------------------
+      console.log('\n[12] Batch 12 — Author-Year References / URLs & Table Bottom-Row / Gutter Snapping');
+
+      // 12a. Author-year bibliography entries & URL-heavy refs pass quality gate cleanly while untranslated prose is still caught
+      const refTranslator = new translatorMod.PaperTranslator(() => {});
+      const refSamples = [
+        'AI, M. Kimi-k2-instruct (revision 2f7e011), 2025. URL https://huggingface.co/moonshotai/Kimi-K2-Instruct.',
+        'Ahn, M., Dwibedi, D., Finn, C., Arenas, M. G., Gopalakrishnan, K., Hausman, K. AutoRT: Embodied foundation models for large scale orchestration of robotic agents. arXiv preprint arXiv:2401.12963, 2024. URL https://arxiv.org/abs/2401.12963.',
+        'Anthropic. Introducing claude haiku 4.5. https://www.anthropic.com/news/claude-haiku-4-5, Oct 2025a. Announcement of Claude Haiku 4.5.',
+        'H., Vanhoucke, V., Vega, S., Vuong, Q., Watkins, C., Welker, S. Do as I can, not as I say: Grounding language in robotic affordances. In Conference on Robot Learning (CoRL), 2022. URL https://arxiv.org/abs/2204.01691.',
+        'Brown, T., Mann, B., Ryder, N., Subbiah, M., Kaplan, J. D., et al. Language models are few-shot learners. Advances in Neural Information Processing Systems, 33: 1877-1901, 2020.',
+      ];
+      const failedRefGate = refSamples.filter((src) => refTranslator.checkTranslationSanity(src, src, 'zh-CN') !== null);
+      const urlZhOk =
+        refTranslator.checkTranslationSanity(
+          'Project page: https://capgym.github.io/long-path/to/benchmark-assets',
+          '项目主页：https://capgym.github.io/long-path/to/benchmark-assets',
+          'zh-CN'
+        ) === null;
+      const normalProseBlocked =
+        refTranslator.checkTranslationSanity(
+          'LIBERO-PRO (Zhou et al., 2025) evaluates performance of OpenVLA across multiple manipulation tasks under initial position perturbations.',
+          'LIBERO-PRO (Zhou et al., 2025) evaluates performance of OpenVLA across multiple manipulation tasks under initial position perturbations.',
+          'zh-CN'
+        ) !== null;
+      check('Author-year references & URLs pass translation sanity gate while untranslated body prose stays blocked',
+        failedRefGate.length === 0 && urlZhOk && normalProseBlocked,
+        JSON.stringify({ failedRefGate, urlZhOk, normalProseBlocked })
+      );
+
+      // 12b. applyVisionChartBoxes preserves absorbed table bottom row (CaP-Agent0), snaps to PDF hLine, clamps to two-column gutter & respects Table 3 below
+      const twoColSandbox = {
+        pageV2SolvedCache: new Map([[
+          8,
+          {
+            pageW: 612,
+            pageH: 792,
+            twoColumn: true,
+            gutterX: 306,
+            vectors: {
+              hLines: [
+                { x1: 72, x2: 292, y: 792 - 220, thickness: 1 },
+                { x1: 72, x2: 292, y: 792 - 310, thickness: 1 }, // bottom booktabs rule right under CaP-Agent0
+              ],
+              rects: [],
+              images: [],
+            },
+          },
+        ]]),
+        getV2: () => layoutMod,
+      };
+      vm.runInNewContext(viewerFnsCode, twoColSandbox);
+      const t2Paras = [
+        {
+          id: 10,
+          type: 'caption',
+          cleanText: 'Table 2. LIBERO-PRO performance of OpenVLA and CaP-Agent0.',
+          minX: 72,
+          maxX: 292,
+          minY: 792 - 208,
+          maxY: 792 - 120,
+          chartMeta: {
+            kind: 'table',
+            label: 'Table 2',
+            captionText: 'Table 2. LIBERO-PRO performance of OpenVLA and CaP-Agent0.',
+            absorbedTableIds: [11],
+            tableMarkdown: '| Method | Pos | Task |\n| --- | --- | --- |\n| CaP-Agent0 | 0.22 | 0.18 |',
+            cropRect: { x0: 66, y0: 114, x1: 298, y1: 314 },
+          },
+        },
+        {
+          id: 11,
+          type: 'table',
+          cleanText: '| Method | Pos | Task |\n| CaP-Agent0 | 0.22 | 0.18 |',
+          minX: 72,
+          maxX: 292,
+          minY: 792 - 308,
+          maxY: 792 - 220,
+          chartMeta: {
+            kind: 'table',
+            label: 'Table 2',
+            captionText: 'Table 2. LIBERO-PRO performance of OpenVLA and CaP-Agent0.',
+            absorbedIntoParaId: 10,
+            cropRect: { x0: 68, y0: 216, x1: 296, y1: 312 },
+          },
+        },
+        {
+          id: 12,
+          type: 'caption',
+          cleanText: 'Table 3. Results on BEHAVIOR (Li et al., 2024) Tasks',
+          minX: 72,
+          maxX: 292,
+          minY: 792 - 344,
+          maxY: 792 - 328,
+          chartMeta: { kind: 'table', label: 'Table 3', captionText: 'Table 3. Results on BEHAVIOR Tasks', cropRect: { x0: 68, y0: 324, x1: 296, y1: 420 } },
+        },
+      ];
+      // Simulate VLM returning slightly short bottom (y1=292 cutting off CaP-Agent0) and slight right-column bleed (x1=316 > gutterX=306)
+      twoColSandbox.applyVisionChartBoxes(
+        8,
+        t2Paras,
+        [{ kind: 'table', label: 'Table 2', box: [110, 145, 516, 369] }], // x1≈316, y1≈292
+        { pageW: 612, pageH: 792 }
+      );
+      const t2Crop = t2Paras[0].chartMeta.cropRect;
+      check('Table 2 vision box keeps full absorbed bottom row (CaP-Agent0), snaps to gutter & never enters Table 3',
+        t2Crop.y1 >= 310 && t2Crop.y1 <= 326 && t2Crop.x1 <= 305 && t2Crop.y0 <= 120,
+        JSON.stringify(t2Crop)
+      );
     };
     Promise.resolve(runRealSync()).then(() => {
       console.log(`\n===== verify_fixes.js 总结: ${pass} 通过 / ${fail} 失败 =====`);

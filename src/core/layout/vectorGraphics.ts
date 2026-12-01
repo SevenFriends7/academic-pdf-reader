@@ -28,6 +28,12 @@ export interface PdfJsOpsTable {
   constructPath: number;
   curveTo?: number;
   closePath?: number;
+  paintImageXObject?: number;
+  paintInlineImageXObject?: number;
+  paintImageMaskXObject?: number;
+  paintImageXObjectRepeat?: number;
+  paintFormXObjectBegin?: number;
+  paintFormXObjectEnd?: number;
 }
 
 export interface PdfOperatorListLike {
@@ -61,12 +67,13 @@ export function extractRawPageVectors(
   pageH: number
 ): RawPageGraphics {
   if (!opList || !Array.isArray(opList.fnArray) || !ops) {
-    return { hLines: [], vLines: [], rects: [] };
+    return { hLines: [], vLines: [], rects: [], images: [] };
   }
 
   const hLines: VectorHLine[] = [];
   const vLines: VectorVLine[] = [];
   const rects: VectorRect[] = [];
+  const images: VectorRect[] = [];
 
   const addSeg = (x1: number, y1: number, x2: number, y2: number) => {
     const dx = Math.abs(x2 - x1);
@@ -127,6 +134,35 @@ export function extractRawPageVectors(
       const p = applyPt(ctm, rx, ry);
       const q = applyPt(ctm, rx + rw, ry + rh);
       addRect(Math.min(p[0], q[0]), Math.min(p[1], q[1]), Math.abs(q[0] - p[0]), Math.abs(q[1] - p[1]));
+      last = null;
+    } else if (ops.paintFormXObjectBegin !== undefined && fn === ops.paintFormXObjectBegin) {
+      stack.push(ctm.slice());
+      if (Array.isArray(args) && Array.isArray(args[0]) && (args[0] as unknown[]).length >= 6) {
+        ctm = mulMatrix(ctm, (args[0] as unknown[]).map(Number));
+      }
+      last = null;
+    } else if (ops.paintFormXObjectEnd !== undefined && fn === ops.paintFormXObjectEnd) {
+      ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+      last = null;
+    } else if (
+      (ops.paintImageXObject !== undefined && fn === ops.paintImageXObject) ||
+      (ops.paintInlineImageXObject !== undefined && fn === ops.paintInlineImageXObject) ||
+      (ops.paintImageMaskXObject !== undefined && fn === ops.paintImageMaskXObject)
+    ) {
+      const p0 = applyPt(ctm, 0, 0);
+      const p1 = applyPt(ctm, 1, 0);
+      const p2 = applyPt(ctm, 0, 1);
+      const p3 = applyPt(ctm, 1, 1);
+      const ix1 = Math.min(p0[0], p1[0], p2[0], p3[0]);
+      const ix2 = Math.max(p0[0], p1[0], p2[0], p3[0]);
+      const iy1 = Math.min(p0[1], p1[1], p2[1], p3[1]);
+      const iy2 = Math.max(p0[1], p1[1], p2[1], p3[1]);
+      const iw = ix2 - ix1;
+      const ih = iy2 - iy1;
+      // Ignore tiny 1-15pt inline bullet icons or full-page scan background (>96% page area)
+      if (iw >= 16 && ih >= 16 && !(iw >= pageW * 0.96 && ih >= pageH * 0.96)) {
+        images.push({ x: ix1, y: iy1, w: iw, h: ih });
+      }
       last = null;
     } else if (fn === ops.constructPath && Array.isArray(args) && args[0] && args[1]) {
       const subOps = args[0] as ArrayLike<number>;
@@ -189,10 +225,23 @@ export function extractRawPageVectors(
     if (dedupV.length >= 1800) break;
   }
 
+  const dedupImgs: VectorRect[] = [];
+  const seenImg = new Set<string>();
+  for (const im of images) {
+    if (!inPage(im.x, im.y) && !inPage(im.x + im.w, im.y + im.h)) continue;
+    const key = `${Math.round(im.x)}:${Math.round(im.y)}:${Math.round(im.w)}:${Math.round(im.h)}`;
+    if (!seenImg.has(key)) {
+      seenImg.add(key);
+      dedupImgs.push(im);
+    }
+    if (dedupImgs.length >= 240) break;
+  }
+
   return {
     hLines: dedupH,
     vLines: dedupV,
     rects: rects.slice(0, 600),
+    images: dedupImgs,
   };
 }
 
@@ -260,9 +309,9 @@ export function inspectCaptionContext(
       const clean = txt.replace(/\s+/g, ' ').trim();
       const overlapsBoxX = Math.min(r.x2, box.x2 + 16) > Math.max(r.x1, box.x1 - 16);
       const isTableCap =
-        /^(?:Tab(?:le)?s?\.?\s*[IVX\d]+|表\s*\d+)\b[\s.:：—–\-]/i.test(clean) && !CAPTION_INLINE_REF_RE.test(clean);
+        /^(?:(?:Extended\s+Data|Supplement(?:ary|al)?|SI)\s+)?(?:Tab(?:le)?s?\.?\s*[A-Za-z]?[IVX\d]+(?:\.\d+)?|表\s*[A-Za-z]?\d+(?:\.\d+)?)\b[\s.:：—–\-]/i.test(clean) && !CAPTION_INLINE_REF_RE.test(clean);
       const isFigCap =
-        /^(?:Fig(?:ure)?s?\.?\s*\d+|图\s*\d+)\b[\s.:：—–\-]/i.test(clean) && !CAPTION_INLINE_REF_RE.test(clean);
+        /^(?:(?:Extended\s+Data|Supplement(?:ary|al)?|SI)\s+)?(?:Fig(?:ure)?s?\.?\s*[A-Za-z]?\d+(?:\.\d+)?|Chart\s*[A-Za-z]?\d+|Scheme\s*[A-Za-z]?\d+|Diagram\s*[A-Za-z]?\d+|图\s*[A-Za-z]?\d+(?:\.\d+)?)\b[\s.:：—–\-]/i.test(clean) && !CAPTION_INLINE_REF_RE.test(clean);
       const words = (clean.match(/[A-Za-z]{2,}/g) || []).length;
       const isProse = words >= 8 && !isTableCap && !isFigCap && r.x2 - r.x1 > (box.x2 - box.x1) * 0.45;
       return { y: r.y, overlapsBoxX, isTableCap, isFigCap, isProse };
@@ -301,7 +350,8 @@ function isGenuineTableRegion(
   pageW: number,
   pageH: number,
   vLines: VectorVLine[] = [],
-  rects: VectorRect[] = []
+  rects: VectorRect[] = [],
+  images: VectorRect[] = []
 ): boolean {
   const height = box.maxY - box.minY;
   const maxTableH = Math.max(520, pageH * 0.90);
@@ -311,6 +361,24 @@ function isGenuineTableRegion(
   // A box sitting immediately above a `Figure N:` caption without an adjacent `Table N:` caption is a Figure!
   if (captionCtx.hasFigureCaptionBelow && !captionCtx.hasTableCaptionAdjacent) {
     return false;
+  }
+
+  // A candidate region without an adjacent Table caption that overlaps substantial embedded bitmap figures is a Figure/Chart, not a Table!
+  if (!captionCtx.hasTableCaptionAdjacent && images.length > 0) {
+    const boxArea = Math.max(1, (box.x2 - box.x1) * height);
+    let overlapArea = 0;
+    let overlappingImgs = 0;
+    for (const im of images) {
+      const ox = Math.min(box.x2, im.x + im.w) - Math.max(box.x1, im.x);
+      const oy = Math.min(box.maxY, im.y + im.h) - Math.max(box.minY, im.y);
+      if (ox > 8 && oy > 8) {
+        overlapArea += ox * oy;
+        overlappingImgs++;
+      }
+    }
+    if (overlappingImgs >= 2 || overlapArea / boxArea >= 0.14) {
+      return false;
+    }
   }
 
   const rawInside = glyphs.filter((g) => {
@@ -500,12 +568,14 @@ export function classifyPageVectors(
   const hLines = raw?.hLines || [];
   const vLines = raw?.vLines || [];
   const rects = raw?.rects || [];
+  const images = raw?.images || [];
 
   if (hLines.length === 0 && rects.length === 0) {
     return {
       hLines: [],
       vLines,
       rects,
+      images,
       mathBars: [],
       tableRegions: [],
       algoBoxes: [],
@@ -697,7 +767,7 @@ export function classifyPageVectors(
       continue;
     }
 
-    if (isGenuineTableRegion(box, glyphs, bodyFontSize, pageW, pageH, vLines, rects)) {
+    if (isGenuineTableRegion(box, glyphs, bodyFontSize, pageW, pageH, vLines, rects, images)) {
       tableRegions.push(box);
       cl.forEach((c) => usedLineIndices.add(c.idx));
       cmidIndices.forEach((i) => usedLineIndices.add(i));
@@ -756,7 +826,7 @@ export function classifyPageVectors(
     const overlapsExisting = tableRegions.some(
       (t) => Math.min(t.x2, box.x2) > Math.max(t.x1, box.x1) && Math.min(t.maxY, box.maxY) > Math.max(t.minY, box.minY)
     );
-    if (!overlapsExisting && isGenuineTableRegion(box, glyphs, bodyFontSize, pageW, pageH, vLines, rects)) {
+    if (!overlapsExisting && isGenuineTableRegion(box, glyphs, bodyFontSize, pageW, pageH, vLines, rects, images)) {
       tableRegions.push(box);
     }
   }
@@ -820,6 +890,7 @@ export function classifyPageVectors(
     hLines,
     vLines,
     rects,
+    images,
     mathBars,
     tableRegions,
     algoBoxes,

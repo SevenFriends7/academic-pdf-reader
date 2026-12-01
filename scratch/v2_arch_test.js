@@ -499,9 +499,10 @@ async function extractRealFontNames(page) {
     };
     const fallbackVision = resolveVisionProviderConfig();
     check(
-      '视觉配置解耦：未单独配置视觉模型时自动回退主接口且标记 isDedicatedVision=false',
+      '视觉配置解耦：DeepSeek 端点未单独填视觉模型时自动启用 deepseek-flash（isDedicatedVision=false）',
       fallbackVision.endpoint === 'https://api.deepseek.com/v1' &&
-        fallbackVision.model === 'deepseek-chat' &&
+        fallbackVision.model === 'deepseek-flash' &&
+        fallbackVision.isConfigured === true &&
         fallbackVision.isDedicatedVision === false
     );
 

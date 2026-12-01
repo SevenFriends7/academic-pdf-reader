@@ -713,7 +713,16 @@ function writeHighlightSheet(
         lineGap: 3.6
       });
     }
-    if (zh) {
+    const chartExplain = String(entry?.para?.chartExplanation || '').trim();
+    if (chartExplain) {
+      writer.paragraph(`图表解读：${chartExplain}`, {
+        size: 10.2,
+        indent: 10,
+        color: [0.07, 0.28, 0.5],
+        spaceAfter: 2,
+        lineGap: 3.6
+      });
+    } else if (zh) {
       writer.paragraph(`译文：${restoreArchivedInlineMath(zh, entry?.para)}`, { size: 10.5, indent: 10, color: [0.07, 0.28, 0.5], spaceAfter: 2 });
     } else if (entry?.para.type === 'formula' || entry?.para.type === 'table') {
       // 公式/表格段落没有常规散文译文：写"无需翻译"，不要写成"还没有译文"让人以为失败了

@@ -161,9 +161,10 @@ export interface GenerateResult {
 }
 
 export const DEFAULT_TRANSLATION_MODEL = 'deepseek-chat';
-export const DEFAULT_ASSISTANT_MODEL = 'deepseek-chat';
+export const DEFAULT_ASSISTANT_MODEL = 'deepseek-flash';
 
 export const KNOWN_GOOD_MODELS = [
+  'deepseek-flash',
   'deepseek-chat',
   'deepseek-reasoner',
   'qwen-plus',
@@ -221,6 +222,8 @@ export interface OpenAICompatOptions {
   temperature?: number;
   maxOutputTokens?: number;
   jsonMode?: boolean;
+  /** 针对 DeepSeek V4.1 Flash 等默认开启思考模式的模型，关闭思考链以大幅降低首字延迟 */
+  disableThinking?: boolean;
   signal?: AbortSignal;
   onDelta?: (chunk: string) => void;
   idleTimeoutMs?: number;
@@ -274,6 +277,9 @@ export async function callOpenAICompatStream(opts: OpenAICompatOptions): Promise
   };
   if (typeof opts.maxOutputTokens === 'number') body.max_tokens = opts.maxOutputTokens;
   if (opts.jsonMode) body.response_format = { type: 'json_object' };
+  if (opts.disableThinking && (/deepseek\.com/i.test(endpoint) || /^deepseek-/i.test(model))) {
+    body.thinking = { type: 'disabled' };
+  }
   const payload = JSON.stringify(body);
 
   const idleTimeoutMs = opts.idleTimeoutMs ?? 60000;

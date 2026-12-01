@@ -30,6 +30,8 @@ import {
 } from '../core/math/mathEngine2D';
 import {
   isProtectedCompoundHyphen,
+  linkChartsAndTables,
+  parseChartCaptionInfo,
   solveAcademicPageLayout,
   splitSentencesBilingual,
   TextBufferBuilder,
@@ -332,6 +334,8 @@ export const AcademicV2 = {
   resolveInlineMathPlaceholders,
   restorePlaceholdersToMarkdownLatex,
   solveAcademicPageLayout,
+  parseChartCaptionInfo,
+  linkChartsAndTables,
   splitSentencesBilingual,
   isProtectedCompoundHyphen,
   TextBufferBuilder,

@@ -42,6 +42,14 @@ export interface ArchivedParagraph {
   inlineMathTokens?: Array<{ id: string; placeholder?: string; latex: string; rawText?: string }>;
   /** Markdown table string when `type === 'table'` */
   tableMarkdown?: string;
+  /** AI-generated reader-friendly explanation for figure/chart/table cards */
+  chartExplanation?: string;
+  /** Chart/table display label (e.g. 'Figure 2', 'Table 1') */
+  chartLabel?: string;
+  /** Chart kind ('figure' | 'table') */
+  chartKind?: 'figure' | 'table';
+  /** True when this child table/label paragraph was absorbed into its parent chart card */
+  chartAbsorbed?: boolean;
 }
 
 /**
@@ -186,6 +194,9 @@ export function mergeArchivedParagraphs(
       merged.inlineMathTokens = old.inlineMathTokens;
     }
     if (!merged.tableMarkdown && old.tableMarkdown) merged.tableMarkdown = old.tableMarkdown;
+    if (!merged.chartExplanation && old.chartExplanation) merged.chartExplanation = old.chartExplanation;
+    if (!merged.chartLabel && old.chartLabel) merged.chartLabel = old.chartLabel;
+    if (!merged.chartKind && old.chartKind) merged.chartKind = old.chartKind;
     return merged;
   });
 }

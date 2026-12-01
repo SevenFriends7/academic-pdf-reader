@@ -14,7 +14,10 @@ import {
   type LlmImage,
   type LlmTurn
 } from './llmClient';
-import { resolveVisionProviderConfig } from './visionService';
+import { parseDataUrlToLlmImage, resolveVisionProviderConfig } from './visionService';
+import type { VisionChartBox } from './notesStorage';
+
+export type { VisionChartBox } from './notesStorage';
 
 export interface StructuredParagraph {
   type: 'title' | 'abstract' | 'keywords' | 'significance' | 'body' | string;
@@ -161,6 +164,28 @@ export interface AcademicAnswer {
   note?: string;
 }
 
+export interface ChartExplainOptions {
+  requestId: string;
+  kind: 'figure' | 'table';
+  label: string;
+  captionText?: string;
+  tableMarkdown?: string;
+  figureLabels?: string[];
+  pageContext?: string;
+  fullText?: string;
+  page?: number;
+  imageDataUrl?: string;
+  targetLang?: string;
+}
+
+export interface ChartExplainResult {
+  explanation: string;
+  model: string;
+  usedVision: boolean;
+  ttftMs?: number;
+  totalMs: number;
+}
+
 /**
  * 公式输出格式的统一要求（所有翻译提示词共用这一份，避免六处提示词各写一句、以后改漏）。
  *
@@ -199,6 +224,157 @@ const ANSWER_MATH_RULE =
   '例如 $W_K$、$X^l W^l$、$\\hat{Y}_t$、$Q \\in \\mathbb{R}^{HW\\times C}$、$\\mathrm{AttID}(Q,K,V,Y \\mid D)$；' +
   '**不要用反引号包变量或公式**（反引号只留给真正的代码、命令与文件名）。' +
   '这是硬要求：读者就是靠排版好的公式读论文的。';
+
+/**
+ * Construct natural, concise prompts for Chart / Table Explanation cards.
+ * Avoids rigid section templates so explanations read like a knowledgeable peer helping the reader understand the chart.
+ */
+export function buildChartExplainPrompt(
+  options: Omit<ChartExplainOptions, 'requestId'>,
+  usedVision: boolean,
+  targetLangName: string
+): { systemInstruction: string; userPrompt: string } {
+  const kind = options.kind === 'table' ? 'table' : 'figure';
+  const label = String(options.label || (kind === 'table' ? '表格' : '图表')).trim();
+  const lang = targetLangName || '简体中文';
+
+  const systemInstruction = [
+    `读者正在对照左侧原版 PDF 读论文，请用自然流畅的${lang}直接帮读者看懂这张${kind === 'table' ? '表格' : '图表'}。`,
+    kind === 'table'
+      ? '不需要逐字翻译表注，也不要把原表整张照抄成大表格；把表注意思、表头与指标含义（含数值高低方向）、表内符号/缩写标注以及最值得关注的结论自然讲清楚即可。'
+      : '不需要逐字翻译图注；结合图面内容与图注，把这张图在展示什么、结构/坐标轴或子图关系、关键符号与缩写，以及读懂它的要点自然讲清楚即可。',
+    '像懂行的同行当面讲解一样娓娓道来，不必套用死板的分节模板，不要开场寒暄；言简意赅、重点突出，篇幅控制在 250~450 字左右方便快速扫读。',
+    ANSWER_MATH_RULE,
+    '代码函数名或含下划线的程序标识符（如 `open_gripper()`、`best_grasp_cam`）必须用反引号 `...`，切勿写成 `$...$`。'
+  ].join('\n');
+
+  const userParts: string[] = [];
+  userParts.push(
+    usedVision
+      ? `请结合截图帮我看懂第 ${options.page || '?'} 页的 ${label}（下方附有文本层提取的辅助信息，若有差异以图片为准）。`
+      : `请帮我看懂第 ${options.page || '?'} 页的 ${label}。`
+  );
+
+  const cap = String(options.captionText || '').trim();
+  if (cap) {
+    userParts.push(`图注/表注：\n${cap.slice(0, 1800)}`);
+  }
+
+  const md = String(options.tableMarkdown || '').trim();
+  if (md) {
+    // 已附带原图截图时只需提供精简表头与前几行参考，避免上万字符拖慢首字响应
+    userParts.push(`提取的表格文本参考：\n${md.slice(0, usedVision ? 2000 : 5500)}`);
+  }
+
+  const labels = Array.isArray(options.figureLabels)
+    ? options.figureLabels.map(s => String(s || '').trim()).filter(Boolean)
+    : [];
+  if (labels.length > 0) {
+    userParts.push(`图内提取标签：${labels.slice(0, usedVision ? 30 : 60).join(' | ').slice(0, usedVision ? 1200 : 2500)}`);
+  }
+
+  const pageCtx = String(options.pageContext || '').trim();
+  if (pageCtx) {
+    userParts.push(`同页正文上下文：\n${pageCtx.slice(0, usedVision ? 1600 : 3200)}`);
+  }
+
+  return {
+    systemInstruction,
+    userPrompt: userParts.join('\n\n')
+  };
+}
+
+/**
+ * 解析视觉模型返回的整页图表/表格包围框 JSON（0..1000 归一化左上原点坐标 [x0, y0, x1, y1]）。
+ * 容忍 ```json 围栏、0..1 小数坐标、颠倒坐标以及近乎重复的框，确保不会把脏框传回前端。
+ */
+export function parseVisionChartLocateResponse(raw: string): VisionChartBox[] {
+  let text = String(raw || '').trim();
+  if (!text) return [];
+  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) text = fence[1].trim();
+  let parsed: any;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const objStart = text.indexOf('{');
+    const objEnd = text.lastIndexOf('}');
+    const arrStart = text.indexOf('[');
+    const arrEnd = text.lastIndexOf(']');
+    if (objStart >= 0 && objEnd > objStart) {
+      try {
+        parsed = JSON.parse(text.slice(objStart, objEnd + 1));
+      } catch {}
+    }
+    if (!parsed && arrStart >= 0 && arrEnd > arrStart) {
+      try {
+        parsed = JSON.parse(text.slice(arrStart, arrEnd + 1));
+      } catch {}
+    }
+  }
+  if (!parsed) return [];
+  const list = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed.charts)
+    ? parsed.charts
+    : Array.isArray(parsed.items)
+    ? parsed.items
+    : Array.isArray(parsed.regions)
+    ? parsed.regions
+    : [];
+
+  const clamp = (n: number) => Math.max(0, Math.min(1000, Math.round(n)));
+  const iou = (a: [number, number, number, number], b: [number, number, number, number]): number => {
+    const ix = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+    const iy = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+    const inter = ix * iy;
+    if (inter <= 0) return 0;
+    const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+    const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+    return inter / Math.max(1, areaA + areaB - inter);
+  };
+
+  const out: VisionChartBox[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rawBox = Array.isArray(item.box) ? item.box : Array.isArray(item.bbox) ? item.bbox : null;
+    if (!rawBox || rawBox.length < 4) continue;
+    let nums = rawBox.slice(0, 4).map((v: any) => Number(v));
+    if (!nums.every((n: number) => Number.isFinite(n))) continue;
+    // 兼容模型偶发输出 0..1 归一化浮点坐标
+    if (Math.max(...nums) <= 1.05 && Math.min(...nums) >= 0) {
+      nums = nums.map((n: number) => n * 1000);
+    }
+    const x0 = clamp(Math.min(nums[0], nums[2]));
+    const x1 = clamp(Math.max(nums[0], nums[2]));
+    const y0 = clamp(Math.min(nums[1], nums[3]));
+    const y1 = clamp(Math.max(nums[1], nums[3]));
+    const w = x1 - x0;
+    const h = y1 - y0;
+    if (w < 35 || h < 20) continue;
+    if (w > 995 && h > 960) continue;
+
+    const rawLabel = String(item.label || item.name || item.title || '').replace(/\s+/g, ' ').trim().slice(0, 48);
+    const rawKind = String(item.kind || item.type || '').toLowerCase().trim();
+    const isTable =
+      rawKind === 'table' ||
+      /^(?:(?:extended\s+data|supplement(?:ary|al)?|si)\s+)?(?:tab(?:le)?s?\.?|表)\b/i.test(rawLabel);
+    const kind: 'figure' | 'table' = isTable ? 'table' : 'figure';
+    const label = rawLabel || (kind === 'table' ? 'Table' : 'Figure');
+    const box: [number, number, number, number] = [x0, y0, x1, y1];
+
+    const dupIdx = out.findIndex((existing) => iou(existing.box, box) >= 0.85);
+    if (dupIdx >= 0) {
+      if (label.length > out[dupIdx].label.length) {
+        out[dupIdx] = { kind, label, box };
+      }
+      continue;
+    }
+    out.push({ kind, label, box });
+    if (out.length >= 12) break;
+  }
+  return out;
+}
 
 const EN_LANGS: Record<string, string> = {
   'zh-CN': '简体中文',
@@ -240,6 +416,60 @@ class ConcurrencyGate {
   }
 }
 
+/** 可被 AbortSignal 立即打断的等待 */
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new LlmError({ kind: 'aborted', apiMessage: '请求已取消' }));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new LlmError({ kind: 'aborted', apiMessage: '请求已取消' }));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * 对瞬时服务端过载（HTTP 503/502/500）、限流（429）或短暂网络抖动做退避重试。
+ * 若流式响应已经开始吐字（canRetry 返回 false），则绝不重复重试以免内容重叠。
+ */
+export async function retryTransientLlm<T>(
+  fn: (attempt: number) => Promise<T>,
+  opts: {
+    signal?: AbortSignal;
+    maxRetries?: number;
+    delaysMs?: number[];
+    canRetry?: () => boolean;
+    onRetry?: (attempt: number, err: LlmError, delayMs: number) => void;
+  } = {}
+): Promise<T> {
+  const maxRetries = Math.max(0, opts.maxRetries ?? 2);
+  const delays = opts.delaysMs && opts.delaysMs.length > 0 ? opts.delaysMs : [1200, 2500];
+  let lastErr: any;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err: any) {
+      lastErr = err;
+      const errKind = err && (err instanceof LlmError || err.name === 'LlmError') ? String(err.kind || '') : '';
+      const isTransient = errKind === 'server' || errKind === 'rate-limit' || errKind === 'network';
+      const allowed = !opts.canRetry || opts.canRetry();
+      if (!isTransient || !allowed || attempt >= maxRetries || opts.signal?.aborted) {
+        throw err;
+      }
+      const delayMs = delays[Math.min(attempt, delays.length - 1)];
+      opts.onRetry?.(attempt + 1, err, delayMs);
+      await sleepAbortable(delayMs, opts.signal);
+    }
+  }
+  throw lastErr;
+}
+
 /** 同内容去重：同一段落在多处同时触发翻译时只打一次 API */
 function contentKey(text: string, lang: string, model: string): string {
   // FNV-1a 32bit + 长度，避免旧版"前 28 字符"签名导致的不同段落碰撞
@@ -262,6 +492,14 @@ export class PaperTranslator {
   private pageTextIndex: Map<number, { type: string; text: string }[]> = new Map();
   /** 正在进行的 AI 问答，用于取消 */
   private aiRequests: Map<string, AbortController> = new Map();
+  /** 正在进行的图表解读请求，用于取消 */
+  private chartRequests: Map<string, AbortController> = new Map();
+  /** 正在进行的图表视觉定位请求，用于取消 */
+  private chartLocateRequests: Map<string, AbortController> = new Map();
+  /** 图表解读并发闸门：2 路并行兼顾速度与 DeepSeek 并发稳定性（防 503 拥堵） */
+  private chartGate: ConcurrencyGate = new ConcurrencyGate(2);
+  /** 视觉图表定位并发闸门：单路串行避免并发打爆视觉端点 */
+  private locateGate: ConcurrencyGate = new ConcurrencyGate(1);
 
   constructor(log?: (msg: string) => void) {
     this.log = log || ((m: string) => console.log(`[Translator] ${m}`));
@@ -1090,6 +1328,7 @@ ${sentences[i]}
    * @returns 不合格原因；合格返回 null
    */
   private checkTermFidelity(source: string, out: string): string | null {
+    if (this.isProperNounOrCitationLike(source)) return null;
     const missing = missingRiskyTerms(source, out);
     if (missing.length === 0) return null;
     return `术语必须保留英文原词，但译文里缺少：${missing.join('、')}。请在中文译法后用括号附上该英文术语`;
@@ -1105,17 +1344,42 @@ ${sentences[i]}
     const plain = this.stripLatexForCounting(s).trim();
     if (!plain) return true;
 
-    // 1. 邮箱、URL、DOI、ORCID
-    if (/\S+@\S+\.\S+/.test(plain) && (plain.match(/\b(?:the|is|are|was|were|we|our|this|that|which)\b/g) || []).length <= 1) {
+    const hasUrl = /https?:\/\/\S+|www\.\S+/i.test(s);
+    const hasYear = /\b(?:19|20)\d{2}[a-d]?\b/.test(s);
+    const hasVenueCue =
+      /\b(?:et\s+al\.?|In\s+(?:CVPR|ICCV|ECCV|NeurIPS|ICML|ICLR|CoRL|RSS|ICRA|IROS|AAAI|ACL|EMNLP|IEEE|ACM|Conference|Proceedings|Advances\s+in)|arXiv(?:\s+preprint)?|Proc(?:eedings)?\s+of|Journal\s+of|Trans(?:actions)?\s+on|Advances\s+in\s+Neural|URL\b|pp\.|vol\.|revision\s+[0-9a-f]{5,})\b/i.test(
+        s
+      );
+    const authorInitPairs = (
+      s.match(/(?:^|[\s,(;])[A-Z][A-Za-z'\-]{1,22},\s+(?:[A-Z]\.(?:\s*-\s*[A-Z]\.|\s+[A-Z]\.)?)/g) || []
+    ).length;
+
+    // 1. 邮箱、纯 URL / DOI 行
+    if (/\S+@\S+\.\S+/.test(s) && (plain.match(/\b(?:the|is|are|was|were|we|our|this|that|which)\b/g) || []).length <= 1) {
+      return true;
+    }
+    if (/^(?:URL\s+)?(?:https?:\/\/\S+|www\.\S+|doi:\s*\S+)\.?$/i.test(s)) {
       return true;
     }
 
-    // 2. 参考文献条目 (`[12] S. W. Oh, ... In ICCV, 2019.`)
+    // 2. 参考文献条目：编号式 (`[12] S. W. Oh, ...`)、作者-年份式 (`Ahn, M., Dwibedi, D., ...`, `AI, M. Kimi-k2-instruct ..., 2025. URL ...`)、
+    //    跨栏/跨页文献残片 (`H., Vanhoucke, V., Vega, S., ... CoRL, 2022.`) 及带 URL/年份的机构技术报告 (`Anthropic. ... https://..., Oct 2025a.`)
     if (
       /^\[\d{1,3}\]\s+[A-Z]/.test(plain) &&
-      (/\b(?:19|20)\d{2}\b/.test(plain) ||
-        /\b(?:et\s+al|In\s+(?:CVPR|ICCV|ECCV|NeurIPS|ICML|ICLR|AAAI|ACL|EMNLP|IEEE|ACM)|arXiv|Proc(?:eedings)?|Journal|Trans(?:actions)?|pp\.|vol\.)\b/i.test(plain) ||
-        /[A-Z]\.\s*[A-Z]\.|[A-Z][a-z]+,\s*[A-Z]\./.test(plain))
+      (hasYear || hasVenueCue || authorInitPairs >= 1 || /[A-Z]\.\s*[A-Z]\./.test(s))
+    ) {
+      return true;
+    }
+    if (authorInitPairs >= 3) {
+      return true;
+    }
+    if (authorInitPairs >= 1 && (hasUrl || hasVenueCue || (hasYear && s.length <= 450))) {
+      return true;
+    }
+    if (
+      hasUrl &&
+      (hasYear || hasVenueCue) &&
+      /^(?:URL\s+|[A-Z][A-Za-z0-9&.\-]{1,24}(?:\s+[A-Z][A-Za-z0-9&.\-]{1,20}){0,3}\.\s+)/.test(s)
     ) {
       return true;
     }
@@ -1226,7 +1490,8 @@ ${sentences[i]}
   }
 
   /**
-   * 剥掉 LaTeX 片段与 `⟦M1⟧`/`⟦…⟧` 公式占位符，只留"真正的文字"（用于语言判断与相似度比较）。
+   * 剥掉 LaTeX 片段、`⟦M1⟧`/`⟦…⟧` 公式占位符以及 URL/DOI/arXiv/版本哈希等不可翻译标识，
+   * 只留"真正的文字"（用于语言判断与相似度比较，避免长 URL 把中文占比拉到阈值以下）。
    */
   private stripLatexForCounting(s: string): string {
     return String(s || '')
@@ -1236,7 +1501,12 @@ ${sentences[i]}
       .replace(/\\\[[\s\S]*?\\\]/g, ' ')
       .replace(/\\\([\s\S]*?\\\)/g, ' ')
       .replace(/\$[^$\n]*?\$/g, ' ')
-      .replace(/\\[a-zA-Z]+/g, ' ');
+      .replace(/\\[a-zA-Z]+/g, ' ')
+      .replace(/https?:\/\/[^\s)）\]}>]+/gi, ' ')
+      .replace(/\bwww\.[^\s)）\]}>]+/gi, ' ')
+      .replace(/\bdoi:\s*[^\s)）\]}>]+/gi, ' ')
+      .replace(/\barXiv(?:\s+preprint)?\s*(?:arXiv:)?\d{4}\.\d+(?:v\d+)?/gi, ' ')
+      .replace(/\b(?:revision|rev\.?|commit)\s+[0-9a-f]{5,}\b/gi, ' ');
   }
 
   /**
@@ -1647,6 +1917,26 @@ ${sentences.map((s, i) => `[${i + 1}] ${s}`).join('\n')}
     return false;
   }
 
+  public cancelChartExplain(requestId: string): boolean {
+    const ctrl = this.chartRequests.get(requestId);
+    if (ctrl) {
+      ctrl.abort();
+      this.chartRequests.delete(requestId);
+      return true;
+    }
+    return false;
+  }
+
+  public cancelChartLocate(requestId: string): boolean {
+    const ctrl = this.chartLocateRequests.get(requestId);
+    if (ctrl) {
+      ctrl.abort();
+      this.chartLocateRequests.delete(requestId);
+      return true;
+    }
+    return false;
+  }
+
   /**
    * AI 回答的输出上限（token）——按回答长短分档。
    * 简短：1024 token；适中：3072 token；详尽：16384 token（不限篇幅）。
@@ -1901,6 +2191,311 @@ ${sentences.map((s, i) => `[${i + 1}] ${s}`).join('\n')}
       };
     } finally {
       this.aiRequests.delete(options.requestId);
+    }
+  }
+
+  /**
+   * 流式 AI 图表/表格解读（替代右侧鸡肋的 Excel 风格表格和生硬图注直译）。
+   * 双模自适应：
+   *   1. 若已配置视觉多模态模型且附带图表裁图 → 自动走多模态看图解读（精度最高）；
+   *   2. 若仅配置文本大模型（如 DeepSeek）→ 自动无缝降级为文本增强解读（结合图注 + 表头/数据 + 图内标签 + 全文引用上下文）。
+   */
+  public async streamChartExplanation(
+    options: ChartExplainOptions,
+    onDelta?: (chunk: string) => void,
+    onMeta?: (meta: { usedVision: boolean; model: string }) => void
+  ): Promise<ChartExplainResult> {
+    const cfg = this.cfg();
+    const rawImg = String(options.imageDataUrl || '').trim();
+    const visionCfg = resolveVisionProviderConfig();
+    const canUseVision = Boolean(rawImg && visionCfg.isConfigured);
+
+    let endpoint = '';
+    let apiKey = '';
+    let model = '';
+    let usedVision = false;
+
+    if (canUseVision) {
+      endpoint = visionCfg.endpoint.replace(/\/+$/, '');
+      apiKey = visionCfg.apiKey;
+      model = visionCfg.model;
+      usedVision = true;
+    } else {
+      const service = cfg.get<string>('translationService', 'openai-compatible');
+      apiKey = (cfg.get<string>('apiKey', '') || '').trim();
+      if (!apiKey) {
+        throw new LlmError({
+          kind: 'no-key',
+          apiMessage:
+            service === 'built-in'
+              ? '图表解读需要配置大模型 API Key（当前为内置免费翻译模式）。点击「配置 API」填入 DeepSeek 或其他兼容接口即可开启。'
+              : '尚未配置大模型 API Key（academicReader.apiKey），配置后即可自动生成图表解读。'
+        });
+      }
+      endpoint = (cfg.get<string>('apiEndpoint', 'https://api.deepseek.com/v1') || '').replace(/\/+$/, '');
+      const configuredAi = (cfg.get<string>('aiModel', '') || '').trim();
+      const configuredMain = (cfg.get<string>('modelName', 'deepseek-flash') || '').trim();
+      const isDeepSeek = /deepseek\.com/i.test(endpoint) || /^deepseek-/i.test(configuredMain);
+      // DeepSeek 端点默认优先使用 DeepSeek V4.1 Flash (`deepseek-flash`)
+      model = configuredAi || (isDeepSeek ? 'deepseek-flash' : configuredMain) || 'deepseek-flash';
+      usedVision = false;
+    }
+
+    const ctrl = new AbortController();
+    this.chartRequests.set(options.requestId, ctrl);
+
+    const targetLang = langName(options.targetLang || cfg.get<string>('targetLanguage', 'zh-CN'));
+    const { systemInstruction: baseSystem, userPrompt } = buildChartExplainPrompt(options, usedVision, targetLang);
+
+    // 看图模式下模型已直接读取高清原图，仅补充精简的跨页相关上下文，避免把整篇论文灌入导致首字延迟暴涨
+    const pageCtxLen = String(options.pageContext || '').trim().length;
+    let paperCtxSlice = '';
+    if (!usedVision || pageCtxLen < 600) {
+      const queryHint = `${options.label || ''} ${(options.captionText || '').slice(0, 120)}`.trim();
+      const wholePaper = this.buildWholePaperContext(
+        options.fullText || this.cachedWholePaperText,
+        options.page,
+        queryHint
+      );
+      if (options.fullText && options.fullText.trim()) {
+        this.cachedWholePaperText = options.fullText.trim();
+      }
+      paperCtxSlice = wholePaper ? wholePaper.slice(0, usedVision ? 2400 : 9000) : '';
+    }
+    const systemInstruction = paperCtxSlice
+      ? `${baseSystem}\n\n论文参考上下文：\n${paperCtxSlice}`
+      : baseSystem;
+
+    const images: LlmImage[] | undefined = usedVision ? [parseDataUrlToLlmImage(rawImg, 'image/jpeg')] : undefined;
+    // 对 DeepSeek V4.1 Flash 关闭思考链（thinking: disabled），保留完整识图能力的同时把首字延迟从 15~30s 压低到 1~2s
+    const disableThinking = /deepseek-flash/i.test(model);
+    const initialMaxTokens = disableThinking ? 2048 : (/deepseek-reasoner|thinking|r1/i.test(model) ? 8192 : 2048);
+
+    try {
+      return await this.chartGate.run(async () => {
+        if (ctrl.signal.aborted) {
+          throw new LlmError({ kind: 'aborted', model, apiMessage: '图表解读已取消' });
+        }
+        onMeta?.({ usedVision, model });
+        const startedAt = Date.now();
+        let streamedAny = false;
+        const safeDelta = onDelta
+          ? (chunk: string) => {
+              if (chunk) streamedAny = true;
+              onDelta(chunk);
+            }
+          : undefined;
+        const runOnce = (
+          ep: string,
+          key: string,
+          mdl: string,
+          sys: string,
+          usr: string,
+          imgs: LlmImage[] | undefined,
+          noThink: boolean,
+          maxOut: number
+        ) =>
+          callOpenAICompatStream({
+            endpoint: ep,
+            apiKey: key,
+            model: mdl,
+            systemInstruction: sys,
+            turns: [{ role: 'user', text: usr }],
+            images: imgs,
+            temperature: 0.35,
+            maxOutputTokens: maxOut,
+            disableThinking: noThink,
+            signal: ctrl.signal,
+            onDelta: safeDelta,
+            idleTimeoutMs: 60000,
+            totalTimeoutMs: 180000
+          });
+
+        const executePrimary = async () => {
+          try {
+            return await runOnce(endpoint, apiKey, model, systemInstruction, userPrompt, images, disableThinking, initialMaxTokens);
+          } catch (err: any) {
+            if (!streamedAny && err instanceof LlmError && err.kind === 'empty' && initialMaxTokens < 16000) {
+              return await runOnce(
+                endpoint,
+                apiKey,
+                model,
+                systemInstruction,
+                userPrompt,
+                images,
+                disableThinking,
+                Math.min(16000, initialMaxTokens * 2)
+              );
+            }
+            throw err;
+          }
+        };
+
+        let res: { text: string; ttftMs?: number };
+        let finalModel = model;
+        let finalUsedVision = usedVision;
+        try {
+          res = await retryTransientLlm(() => executePrimary(), {
+            signal: ctrl.signal,
+            maxRetries: 2,
+            delaysMs: [1200, 2500],
+            canRetry: () => !streamedAny,
+            onRetry: (n, err, d) => this.log(`图表解读遇到瞬时错误 (${err.kind} ${err.status || ''})，${d}ms 后第 ${n} 次重试`)
+          });
+        } catch (err: any) {
+          // 视觉集群持续 503/502 时，若有图注或表格文本且配置了不同文本模型（如 deepseek-chat），自动平滑降级确保不报红框
+          const textApiKey = (cfg.get<string>('apiKey', '') || '').trim();
+          const textEndpoint = (cfg.get<string>('apiEndpoint', 'https://api.deepseek.com/v1') || '').replace(/\/+$/, '');
+          const textModel =
+            (cfg.get<string>('aiModel', '') || '').trim() ||
+            (cfg.get<string>('modelName', 'deepseek-chat') || '').trim();
+          const hasTextContext =
+            String(options.captionText || '').trim().length >= 16 ||
+            String(options.tableMarkdown || '').trim().length >= 24 ||
+            (Array.isArray(options.figureLabels) && options.figureLabels.length >= 2);
+          if (
+            !streamedAny &&
+            usedVision &&
+            err instanceof LlmError &&
+            err.kind === 'server' &&
+            textApiKey &&
+            textModel &&
+            textModel !== model &&
+            hasTextContext
+          ) {
+            this.log(`视觉模型 ${model} 持续服务端故障 (${err.status || err.kind})，自动降级至 ${textModel} 结合图注/表头解读`);
+            const fbPrompt = buildChartExplainPrompt(options, false, targetLang);
+            const fbSys = paperCtxSlice ? `${fbPrompt.systemInstruction}\n\n论文参考上下文：\n${paperCtxSlice}` : fbPrompt.systemInstruction;
+            finalModel = textModel;
+            finalUsedVision = false;
+            onMeta?.({ usedVision: false, model: textModel });
+            res = await retryTransientLlm(
+              () => runOnce(textEndpoint, textApiKey, textModel, fbSys, fbPrompt.userPrompt, undefined, /deepseek-flash/i.test(textModel), 2048),
+              { signal: ctrl.signal, maxRetries: 1, delaysMs: [1000], canRetry: () => !streamedAny }
+            );
+          } else {
+            throw err;
+          }
+        }
+        const explanation = (res.text || '').trim();
+        if (!explanation) {
+          throw new LlmError({ kind: 'empty', model: finalModel, apiMessage: '图表解读返回空内容' });
+        }
+        return {
+          explanation,
+          model: finalModel,
+          usedVision: finalUsedVision,
+          ttftMs: res.ttftMs,
+          totalMs: Date.now() - startedAt
+        };
+      });
+    } finally {
+      this.chartRequests.delete(options.requestId);
+    }
+  }
+
+  /**
+   * 视觉模型整页图表/表格精准定位（0..1000 标尺坐标对齐）。
+   * 解决纯几何启发式在代码对比图、无边框多子图、跨栏复杂架构图上容易半截切断的问题；
+   * 仅对可能含图的页调用一次并按页落盘缓存，后续翻页/重开零额外延迟。
+   */
+  public async locatePageCharts(options: {
+    requestId: string;
+    page: number;
+    imageDataUrl: string;
+    hintLabels?: string[];
+  }): Promise<{ charts: VisionChartBox[]; model: string; totalMs: number }> {
+    const rawImg = String(options.imageDataUrl || '').trim();
+    if (!rawImg) {
+      return { charts: [], model: '', totalMs: 0 };
+    }
+    const visionCfg = resolveVisionProviderConfig();
+    if (!visionCfg.isConfigured) {
+      throw new LlmError({
+        kind: visionCfg.apiKey ? 'invalid-request' : 'no-key',
+        apiMessage: visionCfg.reason || '视觉图表定位需要支持读图的视觉模型（如 deepseek-flash / qwen-vl / gpt-4o）。'
+      });
+    }
+
+    const endpoint = visionCfg.endpoint.replace(/\/+$/, '');
+    const apiKey = visionCfg.apiKey;
+    const model = visionCfg.model;
+    const ctrl = new AbortController();
+    this.chartLocateRequests.set(options.requestId, ctrl);
+
+    const systemInstruction = [
+      'You are an exact academic PDF visual layout detector. Locate every Figure (including architecture diagrams, plots, visual comparisons, and framed code/prompt comparison figures) and every Table on the given page image.',
+      'The page image has a 0-1000 horizontal X coordinate ruler along the top edge (0 = left, 1000 = right) and a 0-1000 vertical Y coordinate ruler along the left edge (0 = top, 1000 = bottom).',
+      'Read the rulers carefully and return tight bounding boxes [x0, y0, x1, y1] (integers in 0..1000) in JSON.',
+      'CRITICAL RULES:',
+      '1. Each box MUST enclose the ENTIRE figure/table visual area — including any top title (e.g. "Task: ..."), framed code/prompt boxes, subfigure labels ("High-Level", "Low-Level", "(a)", "(b)"), legends, axes, callouts — PLUS its caption ("Figure N..." / "Table N...").',
+      '2. For tables, ALWAYS include the bottom-most data row and bottom horizontal rule (never cut off the last row), and stay strictly within the table column on two-column pages without bleeding into the adjacent column.',
+      '3. NEVER chop off the top half of multi-panel or framed code figures.',
+      '4. NEVER include surrounding body prose paragraphs, section headings, running headers, or page numbers.',
+      '5. If the page has no figures or tables, return {"charts":[]}.',
+      'Respond with ONLY valid JSON matching: {"charts":[{"kind":"figure"|"table","label":"Figure 2","box":[x0,y0,x1,y1]}]}.'
+    ].join('\n');
+
+    const hints = Array.isArray(options.hintLabels)
+      ? options.hintLabels.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 12)
+      : [];
+    const userPrompt = hints.length > 0
+      ? `Locate all figures and tables on page ${options.page}. Local caption hints detected on this page: ${hints.join(', ')}. Include any additional uncaptioned figures/tables if visible. Return JSON only.`
+      : `Locate all figures and tables on page ${options.page}. Return JSON only.`;
+
+    const images: LlmImage[] = [parseDataUrlToLlmImage(rawImg, 'image/jpeg')];
+    const disableThinking = /deepseek-flash/i.test(model);
+
+    try {
+      return await this.locateGate.run(async () => {
+        if (ctrl.signal.aborted) {
+          throw new LlmError({ kind: 'aborted', model, apiMessage: '图表定位已取消' });
+        }
+        const startedAt = Date.now();
+        const callOnce = (jsonMode: boolean) =>
+          callOpenAICompatStream({
+            endpoint,
+            apiKey,
+            model,
+            systemInstruction,
+            turns: [{ role: 'user', text: userPrompt }],
+            images,
+            jsonMode,
+            temperature: 0.1,
+            maxOutputTokens: 800,
+            disableThinking,
+            signal: ctrl.signal,
+            idleTimeoutMs: 45000,
+            totalTimeoutMs: 90000
+          });
+        let res: { text: string };
+        try {
+          res = await retryTransientLlm(() => callOnce(true), {
+            signal: ctrl.signal,
+            maxRetries: 1,
+            delaysMs: [1200],
+            onRetry: (n, err, d) => this.log(`视觉图表定位遇到瞬时错误 (${err.kind} ${err.status || ''})，${d}ms 后第 ${n} 次重试`)
+          });
+        } catch (err: any) {
+          if (err instanceof LlmError && err.kind === 'invalid-request') {
+            res = await retryTransientLlm(() => callOnce(false), {
+              signal: ctrl.signal,
+              maxRetries: 1,
+              delaysMs: [1200]
+            });
+          } else {
+            throw err;
+          }
+        }
+        const charts = parseVisionChartLocateResponse(res.text);
+        return {
+          charts,
+          model,
+          totalMs: Date.now() - startedAt
+        };
+      });
+    } finally {
+      this.chartLocateRequests.delete(options.requestId);
     }
   }
 

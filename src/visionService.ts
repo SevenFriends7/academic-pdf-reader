@@ -20,7 +20,13 @@ export interface VisionPreset {
 
 export const VISION_PROVIDER_PRESETS: VisionPreset[] = [
   {
-    label: '通义千问 Qwen-VL（阿里云百炼，公式与图表识别极强，推荐）',
+    label: 'DeepSeek V4.1 Flash（deepseek-flash，原生支持识图且理解极强，推荐）',
+    description: 'api.deepseek.com · deepseek-flash',
+    endpoint: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-flash',
+  },
+  {
+    label: '通义千问 Qwen-VL（阿里云百炼，公式与图表识别极强）',
     description: 'dashscope.aliyuncs.com · qwen-vl-max',
     endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     defaultModel: 'qwen-vl-max',
@@ -77,7 +83,7 @@ export function resolveVisionProviderConfig(): VisionProviderConfig {
 
   const endpoint = (visionEndpoint || mainEndpoint).replace(/\/+$/, '');
   const apiKey = visionKey || mainKey;
-  const model = visionModel || mainModel;
+  let model = visionModel || mainModel;
   const isDedicatedVision = Boolean(visionEndpoint || visionKey || visionModel);
 
   if (!apiKey) {
@@ -88,7 +94,21 @@ export function resolveVisionProviderConfig(): VisionProviderConfig {
       isConfigured: false,
       isTextOnlyFallback: false,
       isDedicatedVision,
-      reason: '尚未配置视觉 API Key。可点击「配置视觉引擎」独立配置 Qwen-VL / Gemini / GPT-4o（不影响当前 DeepSeek 文本翻译）。',
+      reason: '尚未配置 API Key。请配置 DeepSeek（默认自动调用 deepseek-flash 识图）或独立视觉模型。',
+    };
+  }
+
+  // DeepSeek 端点在未单独填 visionModel 时，自动切换到原生支持识图的 DeepSeek V4.1 Flash (`deepseek-flash`)
+  const isDeepSeekEndpoint = /deepseek\.com/i.test(endpoint) || /^deepseek-/i.test(mainModel);
+  if (!visionModel && isDeepSeekEndpoint && KNOWN_TEXT_ONLY_MODEL_RE.test(model)) {
+    model = 'deepseek-flash';
+    return {
+      endpoint,
+      apiKey,
+      model,
+      isConfigured: Boolean(endpoint && apiKey),
+      isTextOnlyFallback: false,
+      isDedicatedVision: false,
     };
   }
 
@@ -100,7 +120,7 @@ export function resolveVisionProviderConfig(): VisionProviderConfig {
       isConfigured: false,
       isTextOnlyFallback: true,
       isDedicatedVision: false,
-      reason: `当前主模型「${model}」是纯文本模型，不支持图片输入。请点击「配置视觉引擎」单独填入 Qwen-VL / SiliconFlow / GPT-4o 等视觉模型（正文翻译仍继续走 ${model}）。`,
+      reason: `当前主模型「${model}」是纯文本模型，不支持图片输入。请点击「配置视觉引擎」填写支持识图的模型（如 deepseek-flash / qwen-vl-max / gpt-4o）。`,
     };
   }
 

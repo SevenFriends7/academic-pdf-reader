@@ -13,6 +13,7 @@
 import {
   AcademicParagraph,
   CharMapEntry,
+  ChartMeta,
   ClassifiedPageVectors,
   DecodedGlyphItem,
   InlineMathToken,
@@ -24,6 +25,7 @@ import {
   TableRegionBox,
   TopDownRect,
   VectorHLine,
+  VectorRect,
 } from '../types';
 import { decodePageGlyphs } from '../glyphs/fontDecoder';
 import { classifyPageVectors, inspectCaptionContext, isRunningHeaderText } from './vectorGraphics';
@@ -533,9 +535,14 @@ function classifyHeadingOrSpecialType(
     }
   }
 
-  // Captions (`Figure 1:`, `Fig. 2.`, `Table 1:`, `图 1`, `表 2`) — exclude inline prose references like `Fig. 4 shows...`
-  if (/^(?:Fig(?:ure)?s?\.?\s*\d+|Tab(?:le)?s?\.?\s*[IVX\d]+|图\s*\d+|表\s*\d+)\b[\s.:：—–\-]/i.test(t)) {
-    const proseRefMatch = /^(?:Fig(?:ure)?s?\.?\s*\d+|Tab(?:le)?s?\.?\s*[IVX\d]+)\s+([a-z]{2,})\b/.exec(t);
+  // Captions (`Figure 1:`, `Fig. 2.`, `Table 1:`, `Extended Data Fig. 1:`, `Supplementary Table S1:`, `图 1`, `表 2`) — exclude inline prose references like `Fig. 4 shows...`
+  if (
+    /^(?:(?:Extended\s+Data|Supplement(?:ary|al)?|SI)\s+)?(?:Fig(?:ure)?s?\.?\s*[A-Za-z]?\d+(?:\.\d+)?|Tab(?:le)?s?\.?\s*[A-Za-z]?[IVX\d]+(?:\.\d+)?|Chart\s*[A-Za-z]?\d+|Scheme\s*[A-Za-z]?\d+|Diagram\s*[A-Za-z]?\d+|图\s*[A-Za-z]?\d+(?:\.\d+)?|表\s*[A-Za-z]?\d+(?:\.\d+)?)\b[\s.:：—–\-]/i.test(
+      t
+    )
+  ) {
+    const proseRefMatch =
+      /^(?:Fig(?:ure)?s?\.?\s*[A-Za-z]?\d+|Tab(?:le)?s?\.?\s*[A-Za-z]?[IVX\d]+)\s+([a-z]{2,})\b/.exec(t);
     const isInlineProseRef =
       proseRefMatch &&
       /^(?:shows?|compares?|illustrates?|presents?|lists?|reports?|summarizes?|demonstrates?|depicts?|visualizes?|gives?|provides?|contains?|is|are|was|were|can|also|and|in|on|with|to|for|we|has|have)$/.test(
@@ -621,8 +628,40 @@ function splitRowGlyphSegments(
 }
 
 /**
+ * Detect Page-1 author/affiliation grids (e.g. `Letian Fu* 1,2  Justin Yu* 2  ...` with superscript
+ * affiliation numbers) so multi-column author rows are never misclassified as uncaptioned data tables.
+ */
+function looksLikeAuthorOrAffiliationBlock(cells: string[], fullText: string): boolean {
+  const joined = String(fullText || '').replace(/\s+/g, ' ').trim();
+  if (!joined) return false;
+  const hasRealMetricNum = /\d+\.\d+|\d+\s*%|\b\d{3,}\b/.test(joined);
+  if (hasRealMetricNum) return false;
+
+  const hasAffilKw =
+    /@|\b(?:University|Institute|Department|Dept\.?|Laboratory|School\s+of|Equal\s+contribution|Correspondence|NVIDIA|Google|Meta|Microsoft|Stanford|Berkeley|MIT|CMU|ETH\s+Zurich)\b/i.test(
+      joined
+    );
+  const nonTrivial = cells
+    .map((c) => String(c || '').replace(/\s+/g, ' ').trim())
+    .filter((c) => c.length >= 2 && !/^[\d,\s*†‡∗§¶]+$/.test(c));
+  if (nonTrivial.length === 0) return false;
+
+  const personRe =
+    /^[A-Z][a-zA-Z'""“”.\-]{1,20}(?:\s+[A-Z"“][a-zA-Z'""“”.\-]{1,20}){1,3}(?:\s*[*†‡∗§¶,\d\s]+)?$/;
+  let personHits = 0;
+  for (const c of nonTrivial) {
+    if (personRe.test(c)) personHits++;
+  }
+  const hasAuthorMark = /[*†‡∗§¶]/.test(joined);
+  if (hasAffilKw && (personHits >= 2 || nonTrivial.length <= 16)) return true;
+  if (nonTrivial.length >= 3 && personHits / nonTrivial.length >= 0.45) return true;
+  if (hasAuthorMark && personHits >= 2 && personHits / nonTrivial.length >= 0.3) return true;
+  return false;
+}
+
+/**
  * Detect borderless / single-rule tables (multi-column numeric or caption-anchored tabular blocks)
- * without touching two-column prose (`gaps === 1`) or display equations.
+ * without touching two-column prose (`gaps === 1`), display equations, or Page-1 author grids.
  */
 function detectBorderlessTableRegions(
   glyphs: DecodedGlyphItem[],
@@ -630,7 +669,9 @@ function detectBorderlessTableRegions(
   algoBoxes: TableRegionBox[],
   pageW: number,
   pageH: number,
-  bodyFontSize: number
+  bodyFontSize: number,
+  images: VectorRect[] = [],
+  frontMatterFloorY = Infinity
 ): TableRegionBox[] {
   const gapThresh = Math.max(8, bodyFontSize * 0.95);
   const rows: Array<{ y: number; x1: number; x2: number; glyphs: DecodedGlyphItem[] }> = [];
@@ -655,6 +696,26 @@ function detectBorderlessTableRegions(
   }
   rows.sort((a, b) => b.y - a.y);
 
+  // Merge tiny superscript-only rows (e.g. `* 1,2  * 2  3  4` floating 3..5pt above author lines) into the row below
+  for (let ri = 0; ri < rows.length - 1; ri++) {
+    const r = rows[ri];
+    const nextR = rows[ri + 1];
+    const maxFs = Math.max(...r.glyphs.map((g) => g.fontSize));
+    const nextMaxFs = Math.max(...nextR.glyphs.map((g) => g.fontSize));
+    const rawStr = r.glyphs.map((g) => g.text.trim()).join('');
+    if (
+      maxFs <= nextMaxFs * 0.80 &&
+      r.y - nextR.y <= nextMaxFs * 0.95 &&
+      /^[\d,\s*†‡∗§¶a-z]+$/i.test(rawStr)
+    ) {
+      nextR.glyphs.push(...r.glyphs);
+      nextR.x1 = Math.min(nextR.x1, r.x1);
+      nextR.x2 = Math.max(nextR.x2, r.x2);
+      rows.splice(ri, 1);
+      ri--;
+    }
+  }
+
   const capInlineRef =
     /^(?:Fig(?:ure)?s?\.?\s*\d+|Tab(?:le)?s?\.?\s*[IVX\d]+)\s+(?:shows?|compares?|illustrates?|presents?|lists?|reports?|summarizes?|demonstrates?|depicts?|visualizes?|gives?|provides?|contains?|is|are|was|were|can|also|and|in|on|with|to|for|we|has|have)\b/;
   const captionYs: Array<{ y: number; x1: number; x2: number }> = [];
@@ -671,16 +732,26 @@ function detectBorderlessTableRegions(
 
   const annotated = rows.map((r) => {
     const segs = splitRowGlyphSegments(r.glyphs, gapThresh);
+    const rowMaxFs = Math.max(...r.glyphs.map((g) => g.fontSize));
     const txt = segs.map((s) => s.glyphs.map((g) => g.text).join('')).join(' ');
+    // Exclude tiny superscript affiliation digits when counting genuine tabular numeric values
+    const nonSupTxt = segs
+      .map((s) =>
+        s.glyphs
+          .filter((g) => !(rowMaxFs >= bodyFontSize * 0.85 && g.fontSize <= rowMaxFs * 0.78))
+          .map((g) => g.text)
+          .join('')
+      )
+      .join(' ');
     const words = (txt.match(/[A-Za-z]{2,}/g) || []).length;
-    const nums = (txt.match(/\b\d+(?:\.\d+)?%?\b/g) || []).length;
+    const nums = (nonSupTxt.match(/\b\d+(?:\.\d+)?%?\b/g) || []).length;
     const hasEqTag = /\(\s*\d{1,3}[a-z]?\s*\)\s*$/.test(txt.trim()) && /[=+\-−∑∏∫≤≥≈∈]/.test(txt);
     const isCaption = /^(?:Fig(?:ure)?\.?\s*\d+|Tab(?:le)?\.?\s*[IVX\d]+|图\s*\d+|表\s*\d+)\b/i.test(txt.trim());
     const isRefOrBullet = /^\[\d{1,3}\]\s/.test(txt.trim());
     const hasMultiSubfigRow = (txt.match(/\(\s*[a-f]\s*\)\s+[A-Z]/g) || []).length >= 2;
     const isProse = segs.length <= 2 && words >= 9;
     const isTabular = segs.length >= 3 && !hasEqTag && !isCaption && !isRefOrBullet && !isProse;
-    return { ...r, segs, words, nums, isTabular, hasMultiSubfigRow };
+    return { ...r, segs, txt, words, nums, isTabular, hasMultiSubfigRow };
   });
 
   const out: TableRegionBox[] = [];
@@ -746,9 +817,31 @@ function detectBorderlessTableRegions(
       const hasMultiSubfig = block.some((r) => r.hasMultiSubfigRow);
       const boxH = box.maxY - box.minY;
       const boxW = box.x2 - box.x1;
+      const overlapsBitmapFigure =
+        !nearTableCaption &&
+        images.length > 0 &&
+        (() => {
+          const boxArea = Math.max(1, boxW * Math.max(1, boxH));
+          let ovArea = 0;
+          let ovCount = 0;
+          for (const im of images) {
+            const ox = Math.min(box.x2, im.x + im.w) - Math.max(box.x1, im.x);
+            const oy = Math.min(box.maxY, im.y + im.h) - Math.max(box.minY, im.y);
+            if (ox > 8 && oy > 8) {
+              ovArea += ox * oy;
+              ovCount++;
+            }
+          }
+          return ovCount >= 2 || ovArea / boxArea >= 0.14;
+        })();
+
+      const isFrontMatterAboveAbstract = !nearTableCaption && box.minY >= frontMatterFloorY - 4;
+      const blockSegTexts = block.flatMap((r) => r.segs.map((s) => s.glyphs.map((g) => g.text).join('')));
+      const blockFullText = block.map((r) => r.txt).join(' ');
+      const isAuthorBlock = !nearTableCaption && looksLikeAuthorOrAffiliationBlock(blockSegTexts, blockFullText);
 
       if (
-        (nearTableCaption || (!nearFigureCaptionBelow && !hasMultiSubfig)) &&
+        (nearTableCaption || (!nearFigureCaptionBelow && !hasMultiSubfig && !overlapsBitmapFigure && !isFrontMatterAboveAbstract && !isAuthorBlock)) &&
         alignedCols >= 3 &&
         boxH <= pageH * 0.72 &&
         boxW <= pageW * 0.94 &&
@@ -776,8 +869,13 @@ function buildTableParagraph<TSpan>(
   pageH: number,
   pId: number,
   section: string,
-  hasTableCaptionAdjacent = false
+  hasTableCaptionAdjacent = false,
+  pageNum = 0,
+  frontMatterFloorY = Infinity
 ): AcademicParagraph<TSpan> | null {
+  if (!hasTableCaptionAdjacent && pageNum === 1 && box.minY >= frontMatterFloorY - 4) {
+    return null;
+  }
   const inside = glyphs
     .filter((g) => {
       if (!g.text.trim() || g.isDelimiterExt) return false;
@@ -950,8 +1048,12 @@ function buildTableParagraph<TSpan>(
   );
   const tableRows = rowStrings.slice(headerRowCount);
 
-  // Post-construction quality gate: reject pseudo-tables (e.g. architecture diagrams + sparse right legends)
+  // Post-construction quality gate: reject pseudo-tables (Page-1 author grids, architecture diagrams + sparse legends)
   if (numCols < 2) return null;
+  const allCellTexts = rowStrings.flat();
+  if (!hasTableCaptionAdjacent && looksLikeAuthorOrAffiliationBlock(allCellTexts, allCellTexts.join(' '))) {
+    return null;
+  }
   const measureRows = tableRows.length > 0 ? tableRows : rowStrings;
   const totalMeasRows = Math.max(1, measureRows.length);
   const colNonEmptyCounts = Array.from({ length: numCols }, (_, ci) =>
@@ -963,7 +1065,11 @@ function buildTableParagraph<TSpan>(
   let numericCells = 0;
   for (const r of measureRows) {
     for (const cell of r) {
-      if (/(?:^|[\s(±+\-])\d+(?:\.\d+)?%?(?:[\s),*†‡]|$)/.test(String(cell || '').trim())) {
+      const cellStr = String(cell || '').trim();
+      if (
+        !(/^[A-Z][a-zA-Z'""“”.\-]+\s+[A-Z"“][a-zA-Z'""“”.\-]+.*[*†‡∗\d]$/.test(cellStr)) &&
+        /(?:^|[\s(±+\-])\d+(?:\.\d+)?%?(?:[\s),*†‡]|$)/.test(cellStr)
+      ) {
         numericCells++;
       }
     }
@@ -1103,6 +1209,36 @@ export function solveAcademicPageLayout<TSpan = unknown>(
   }
   const layoutGlyphs = runningHeaderGlyphs.size > 0 ? glyphs.filter((g) => !runningHeaderGlyphs.has(g)) : glyphs;
 
+  // On Page 1, locate `Abstract` / `1. Introduction` floor so title/author/affiliation blocks above it are never treated as tables
+  let frontMatterFloorY = Infinity;
+  if (pageNum === 1) {
+    const p1Rows: Array<{ y: number; glyphs: DecodedGlyphItem[] }> = [];
+    const fmYTol = Math.max(2.5, bodyFontSize * 0.34);
+    for (const g of layoutGlyphs) {
+      if (!g.text.trim()) continue;
+      let r = p1Rows.find((row) => Math.abs(row.y - g.y) <= fmYTol);
+      if (!r) {
+        r = { y: g.y, glyphs: [] };
+        p1Rows.push(r);
+      }
+      r.glyphs.push(g);
+    }
+    p1Rows.sort((a, b) => b.y - a.y);
+    for (const r of p1Rows) {
+      const rowTxt = r.glyphs
+        .slice()
+        .sort((a, b) => a.x - b.x)
+        .map((g) => g.text)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (/^(?:Abstract|摘要|1\.?\s+Introduction|I\.?\s+INTRODUCTION)\b/i.test(rowTxt)) {
+        frontMatterFloorY = r.y;
+        break;
+      }
+    }
+  }
+
   // 1. Identify borderless tables in addition to ruled vector tables, then build & validate `type: 'table'` paragraphs FIRST
   const nonRuledGlyphs = layoutGlyphs.filter((g) => {
     if (g.y < bodyFontSize * 4.4 || g.y > pageH - bodyFontSize * 4.0) return false;
@@ -1117,14 +1253,25 @@ export function solveAcademicPageLayout<TSpan = unknown>(
     vectors.algoBoxes,
     pageW,
     pageH,
-    bodyFontSize
+    bodyFontSize,
+    vectors.images,
+    frontMatterFloorY
   );
   // On two-column pages, also scan each column separately so opposite-column prose cannot mask a single-column borderless table
   const preCol = detectPageColumns(nonRuledGlyphs, pageW, bodyFontSize);
   if (preCol.twoColumn) {
     const knownTables = [...vectors.tableRegions, ...borderlessTables];
     const leftGlyphs = nonRuledGlyphs.filter((g) => g.right <= preCol.gutterX + 6);
-    const leftBorderless = detectBorderlessTableRegions(leftGlyphs, knownTables, vectors.algoBoxes, pageW, pageH, bodyFontSize);
+    const leftBorderless = detectBorderlessTableRegions(
+      leftGlyphs,
+      knownTables,
+      vectors.algoBoxes,
+      pageW,
+      pageH,
+      bodyFontSize,
+      vectors.images,
+      frontMatterFloorY
+    );
     borderlessTables.push(...leftBorderless);
     const rightGlyphs = nonRuledGlyphs.filter((g) => g.x >= preCol.gutterX - 6);
     const rightBorderless = detectBorderlessTableRegions(
@@ -1133,7 +1280,9 @@ export function solveAcademicPageLayout<TSpan = unknown>(
       vectors.algoBoxes,
       pageW,
       pageH,
-      bodyFontSize
+      bodyFontSize,
+      vectors.images,
+      frontMatterFloorY
     );
     borderlessTables.push(...rightBorderless);
   }
@@ -1154,7 +1303,9 @@ export function solveAcademicPageLayout<TSpan = unknown>(
       pageH,
       tableParas.length,
       'table',
-      capCtx.hasTableCaptionAdjacent
+      capCtx.hasTableCaptionAdjacent,
+      pageNum,
+      frontMatterFloorY
     );
     if (tp) {
       validTableRegions.push(box);
@@ -1206,6 +1357,7 @@ export function solveAcademicPageLayout<TSpan = unknown>(
 
   if (activeGlyphs.length === 0) {
     tableParas.forEach((tp, idx) => { tp.id = idx; });
+    linkChartsAndTables(tableParas, vectors, pageW, pageH, bodyFontSize);
     return {
       paras: tableParas,
       glyphs,
@@ -1711,13 +1863,56 @@ export function solveAcademicPageLayout<TSpan = unknown>(
 
       const capFull = cap.section.endsWith('_full');
       const capColSide = cap.section.endsWith('_left') ? '_left' : cap.section.endsWith('_right') ? '_right' : '';
+      const capSpanX1 = capFull ? 0 : Math.max(0, cap.minX - 36);
+      const capSpanX2 = capFull ? pageW : Math.min(pageW, cap.maxX + 36);
+
+      // Enclosing figure frames & bitmaps above this caption (code boxes, bordered subfigures, diagrams)
+      const enclosingFrames = (Array.isArray(vectors?.rects) ? vectors.rects : []).filter((r) => {
+        if (r.w < 55 || r.h < 36 || r.w >= pageW * 0.95 || r.h >= pageH * 0.85) return false;
+        if (r.y + r.h < cap.top - 8 || r.y > cap.top + 540) return false;
+        const xOv = Math.min(r.x + r.w, capSpanX2 + 24) - Math.max(r.x, capSpanX1 - 24);
+        return capFull ? xOv > 20 : xOv > Math.min(r.w, capSpanX2 - capSpanX1) * 0.25;
+      });
+      const enclosingImages = (Array.isArray(vectors?.images) ? vectors.images : []).filter((im) => {
+        if (im.w < 45 || im.h < 32) return false;
+        if (im.y + im.h < cap.top - 8 || im.y > cap.top + 540) return false;
+        const xOv = Math.min(im.x + im.w, capSpanX2 + 24) - Math.max(im.x, capSpanX1 - 24);
+        return capFull ? xOv > 16 : xOv > 16;
+      });
+
+      const isCodeOrFrameLine = (ln: VisualLine<TSpan>, t: string): boolean => {
+        const lnCx = (ln.minX + ln.maxX) / 2;
+        const lnCy = (ln.y + ln.top) / 2;
+        if (
+          enclosingFrames.some(
+            (r) => lnCx >= r.x - 4 && lnCx <= r.x + r.w + 4 && lnCy >= r.y - 4 && lnCy <= r.y + r.h + 4
+          ) ||
+          enclosingImages.some(
+            (im) => lnCx >= im.x - 4 && lnCx <= im.x + im.w + 4 && lnCy >= im.y - 4 && lnCy <= im.y + im.h + 4
+          )
+        ) {
+          return true;
+        }
+        const monoCount = ln.glyphs.filter((g) => g.fontRole === 'mono').length;
+        if (ln.glyphs.length > 0 && monoCount / ln.glyphs.length >= 0.45) return true;
+        if (
+          /^(?:#\s|\/\/\s|import\s+[A-Za-z_]\w*|from\s+[A-Za-z_.]+\s+import\b|def\s+[A-Za-z_]\w*\s*\(|class\s+[A-Za-z_]\w*\s*[:(]|elif\s+.*:|else\s*:|for\s+[A-Za-z_]\w*\s+in\s+.*:|while\s+.*:|print\s*\()/.test(
+            t
+          )
+        ) {
+          return true;
+        }
+        if (/[a-z]{2,}_[a-z]{2,}\s*(?:\(|=|\.|\[)/.test(t)) return true;
+        if (/^[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*\s*=\s*(?:[A-Za-z_]\w*\s*[.(\[]|\[|\{|["'])/.test(t)) return true;
+        return false;
+      };
 
       // Collect lines geometrically above this Figure caption in the matching horizontal span, sorted bottom-up (closest to caption first)
       const aboveCands = visualLines
         .map((ln, idx) => ({ ln, idx }))
         .filter(({ ln, idx }) => {
           if (idx === ci) return false;
-          if (ln.y <= cap.top - 2 || ln.y > cap.top + 440) return false;
+          if (ln.y <= cap.top - 2 || ln.y > cap.top + 540) return false;
           if (ln.isFootnote || ln.isAlgorithm || ln.isMetadata) return false;
           if (capFull) return true;
           if (ln.section.endsWith('_full')) return false;
@@ -1730,11 +1925,14 @@ export function solveAcademicPageLayout<TSpan = unknown>(
           const nxt = aboveCands[k].ln;
           if (nxt.y - aboveCands[pos].ln.y > bodyFontSize * 2.2) break;
           const nt = nxt.text.trim();
+          if (isCodeOrFrameLine(nxt, nt)) continue;
           const nStops = (nt.match(PROSE_STOP_RE) || []).length;
           if (nt.length >= 48 && nStops >= 3 && !DIAGRAM_TOKEN_RE.test(nt)) return true;
         }
         return false;
       };
+
+      let lastCodeOrFrameY = -Infinity;
 
       for (let pos = 0; pos < aboveCands.length; pos++) {
         const { ln } = aboveCands[pos];
@@ -1743,14 +1941,39 @@ export function solveAcademicPageLayout<TSpan = unknown>(
         const yRatio = (pageH - ln.y) / Math.max(1, pageH);
         const isBoldLine = ln.glyphs.some((g) => g.isBold);
         const spType = classifyHeadingOrSpecialType(t, ln.h, isBoldLine, bodyFontSize, pageNum, yRatio);
-        if (spType === 'caption' || spType === 'heading' || spType === 'title' || spType === 'abstract' || spType === 'keywords' || spType === 'metadata') {
+        const inCodeOrFrame = isCodeOrFrameLine(ln, t);
+
+        if (spType === 'caption') {
           break;
         }
-        if (ln.hasEquationTag && /[=<>≤≥]/.test(t)) {
+        if (
+          !inCodeOrFrame &&
+          (spType === 'heading' || spType === 'title' || spType === 'abstract' || spType === 'keywords' || spType === 'metadata')
+        ) {
+          break;
+        }
+        if (!inCodeOrFrame && ln.hasEquationTag && /[=<>≤≥]/.test(t)) {
           break;
         }
 
         const stops = (t.match(PROSE_STOP_RE) || []).length;
+        const lnCx = (ln.minX + ln.maxX) / 2;
+        const isFrameTitleAbove =
+          t.length <= 75 &&
+          stops <= 3 &&
+          !/[.!?]\s*$/.test(t) &&
+          (enclosingFrames.some(
+            (r) => ln.y >= r.y + r.h - 4 && ln.y <= r.y + r.h + 44 && lnCx >= r.x - 40 && lnCx <= r.x + r.w + 40
+          ) ||
+            (lastCodeOrFrameY > 0 && ln.y >= lastCodeOrFrameY - 4 && ln.y <= lastCodeOrFrameY + 44));
+
+        if (inCodeOrFrame || isFrameTitleAbove) {
+          ln.isFigureLabel = true;
+          ln.isDisplayMath = false;
+          if (inCodeOrFrame) lastCodeOrFrameY = Math.max(lastCodeOrFrameY, ln.top);
+          continue;
+        }
+
         const isDiagramToken = DIAGRAM_TOKEN_RE.test(t);
         const isSubfigRow = (t.match(/\(\s*[a-f]\s*\)\s+[A-Z]/g) || []).length >= 2 && stops <= 2 && t.length <= 130;
         const isNumericTickRow = /^[\d.\s,%+\-−]+(?:\s+[A-Za-z]{2,15})?$/.test(t) && (t.match(/\b\d+(?:\.\d+)?\b/g) || []).length >= 2;
@@ -2363,6 +2586,9 @@ export function solveAcademicPageLayout<TSpan = unknown>(
     }
   }
 
+  // Link figures/tables with their captions, internal labels, and full visual crop boxes
+  linkChartsAndTables(paras, vectors, pageW, pageH, bodyFontSize);
+
   return {
     paras,
     glyphs,
@@ -2373,4 +2599,443 @@ export function solveAcademicPageLayout<TSpan = unknown>(
     pageW,
     pageH,
   };
+}
+
+/**
+ * Parse a caption string to determine whether it belongs to a Table or a Figure/Chart,
+ * and extract a concise human-readable label (e.g. `Figure 2`, `Table 1`, `Table 3 / Table 4`, `图 1`).
+ */
+export function parseChartCaptionInfo(text: string): { kind: 'figure' | 'table'; label: string } | null {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+
+  const tableMatch =
+    /^((?:(?:Extended\s+Data|Supplement(?:ary|al)?|SI)\s+)?(?:Tab(?:le)?s?\.?\s*[A-Za-z]?[IVX\d]+(?:\.\d+)?|表\s*[A-Za-z]?\d+(?:\.\d+)?))\b/i.exec(
+      t
+    );
+  if (tableMatch) {
+    let label = tableMatch[1].replace(/\s+/g, ' ').trim();
+    // Detect side-by-side dual captions on the same line (e.g. `Table 3: ... Table 4: ...`)
+    const rest = t.slice(tableMatch[0].length);
+    const secondTable =
+      /\b((?:Tab(?:le)?s?\.?\s*[A-Za-z]?[IVX\d]+(?:\.\d+)?|表\s*[A-Za-z]?\d+(?:\.\d+)?))\s*[:：.—–\-]/i.exec(rest);
+    if (secondTable && secondTable[1].toLowerCase() !== label.toLowerCase()) {
+      label = `${label} / ${secondTable[1].replace(/\s+/g, ' ').trim()}`;
+    }
+    return { kind: 'table', label };
+  }
+
+  const figMatch =
+    /^((?:(?:Extended\s+Data|Supplement(?:ary|al)?|SI)\s+)?(?:Fig(?:ure)?s?\.?\s*[A-Za-z]?\d+(?:\.\d+)?|Chart\s*[A-Za-z]?\d+|Scheme\s*[A-Za-z]?\d+|Diagram\s*[A-Za-z]?\d+|图\s*[A-Za-z]?\d+(?:\.\d+)?))\b/i.exec(
+      t
+    );
+  if (figMatch) {
+    const label = figMatch[1].replace(/\s+/g, ' ').trim();
+    return { kind: 'figure', label };
+  }
+
+  return null;
+}
+
+/**
+ * Unify figures, tables, captions, figure-labels, and vector/bitmap regions into structured `chartMeta`
+ * so the right-side reading pane renders ONE clean AI Chart/Table Explanation card per figure or table
+ * (eliminating fragmented Excel-style grids and separate dry caption translations).
+ */
+export function linkChartsAndTables<TSpan>(
+  paras: Array<AcademicParagraph<TSpan>>,
+  vectors: ClassifiedPageVectors,
+  pageW: number,
+  pageH: number,
+  bodyFontSize: number
+): void {
+  if (!Array.isArray(paras) || paras.length === 0) return;
+
+  const toTopDown = (minX: number, maxX: number, minY: number, maxY: number, pad = 8): TopDownRect => ({
+    x0: Math.max(0, Math.min(pageW, minX - pad)),
+    y0: Math.max(0, Math.min(pageH, pageH - maxY - pad)),
+    x1: Math.max(0, Math.min(pageW, maxX + pad)),
+    y1: Math.max(0, Math.min(pageH, pageH - minY + pad)),
+  });
+
+  const isSubTableLabel = (p: AcademicParagraph<TSpan>) => {
+    const t = String(p.cleanText || '').trim();
+    if (!t || t.length > 90) return false;
+    if (/[.!?。！？]\s*$/.test(t)) return false;
+    const subMatches = t.match(/\(\s*[a-f]\s*\)\s+\S/gi) || [];
+    if (subMatches.length >= 1 && t.length <= 75) return true;
+    const stopWords = (t.match(/\b(?:the|a|an|is|are|was|were|we|our|this|that|which|in|for|with|and|to|of)\b/gi) || []).length;
+    return t.length <= 45 && stopWords <= 1;
+  };
+
+  const isObstruction = (p: AcademicParagraph<TSpan>) =>
+    (p.type === 'body' && !isSubTableLabel(p)) ||
+    p.type === 'heading' ||
+    p.type === 'title' ||
+    p.type === 'abstract' ||
+    p.type === 'keywords';
+
+  const hasObstructionBetween = (
+    lowY: number,
+    highY: number,
+    x1: number,
+    x2: number,
+    excludeIds: Set<number>
+  ): boolean => {
+    if (highY <= lowY + 4) return false;
+    return paras.some((p) => {
+      if (excludeIds.has(p.id) || !isObstruction(p)) return false;
+      const xOv = Math.min(p.maxX, x2 + 12) - Math.max(p.minX, x1 - 12);
+      if (xOv <= Math.max(18, (x2 - x1) * 0.15)) return false;
+      const midY = (p.minY + p.maxY) / 2;
+      return midY > lowY + 2 && midY < highY - 2;
+    });
+  };
+
+  const tableCaptions: Array<{ para: AcademicParagraph<TSpan>; label: string }> = [];
+  const figureCaptions: Array<{ para: AcademicParagraph<TSpan>; label: string }> = [];
+
+  for (const p of paras) {
+    if (p.type !== 'caption') continue;
+    const info = parseChartCaptionInfo(p.cleanText);
+    if (!info) continue;
+    if (info.kind === 'table') tableCaptions.push({ para: p, label: info.label });
+    else figureCaptions.push({ para: p, label: info.label });
+  }
+
+  // 1. Match each `type === 'table'` paragraph to its closest unobstructed Table caption
+  const tablesByCapId = new Map<number, Array<AcademicParagraph<TSpan>>>();
+  const tableParas = paras.filter((p) => p.type === 'table');
+
+  for (const tp of tableParas) {
+    let bestCap: { para: AcademicParagraph<TSpan>; label: string } | null = null;
+    let bestScore = Infinity;
+
+    for (const tc of tableCaptions) {
+      const cap = tc.para;
+      const capW = cap.maxX - cap.minX;
+      const isWideCap = capW >= pageW * 0.52 || Boolean(cap.section && cap.section.endsWith('_full'));
+      const xOv = Math.min(cap.maxX + 32, tp.maxX + 16) - Math.max(cap.minX - 32, tp.minX - 16);
+      const horizOk = xOv > 12 || (isWideCap && tp.minX >= cap.minX - 48 && tp.maxX <= cap.maxX + 48);
+      if (!horizOk) continue;
+
+      const capAboveDist = cap.minY >= tp.maxY - 16 ? Math.max(0, cap.minY - tp.maxY) : Infinity;
+      const capBelowDist = tp.minY >= cap.maxY - 16 ? Math.max(0, tp.minY - cap.maxY) : Infinity;
+      const maxAbove = Math.max(125, bodyFontSize * 12);
+      const maxBelow = Math.max(115, bodyFontSize * 11);
+
+      let vDist = Infinity;
+      let lowY = 0;
+      let highY = 0;
+      if (capAboveDist <= maxAbove && capAboveDist <= capBelowDist) {
+        vDist = capAboveDist;
+        lowY = tp.maxY;
+        highY = cap.minY;
+      } else if (capBelowDist <= maxBelow) {
+        vDist = capBelowDist;
+        lowY = cap.maxY;
+        highY = tp.minY;
+      } else {
+        continue;
+      }
+
+      if (hasObstructionBetween(lowY, highY, tp.minX, tp.maxX, new Set([tp.id, cap.id]))) {
+        continue;
+      }
+
+      // Slight preference for tighter horizontal alignment on ties
+      const centerDiff = Math.abs((cap.minX + cap.maxX) / 2 - (tp.minX + tp.maxX) / 2);
+      const score = vDist + centerDiff * 0.08;
+      if (score < bestScore) {
+        bestScore = score;
+        bestCap = tc;
+      }
+    }
+
+    if (bestCap) {
+      const list = tablesByCapId.get(bestCap.para.id) || [];
+      list.push(tp);
+      tablesByCapId.set(bestCap.para.id, list);
+      tp.chartMeta = {
+        kind: 'table',
+        label: bestCap.label,
+        captionText: bestCap.para.cleanText,
+        absorbedIntoParaId: bestCap.para.id,
+        tableMarkdown: tp.tableMarkdown || '',
+        tableHeaders: Array.isArray(tp.tableHeaders) ? tp.tableHeaders.slice() : [],
+        tableRowCount: Array.isArray(tp.tableRows) ? tp.tableRows.length : 0,
+        cropRect: tp.formulaCropRect || toTopDown(tp.minX, tp.maxX, tp.minY, tp.maxY, 6),
+      };
+    } else {
+      // Uncaptioned standalone table (e.g. continuation table or sub-table without caption on this page)
+      tp.chartMeta = {
+        kind: 'table',
+        label: '数据表格',
+        captionText: '',
+        tableMarkdown: tp.tableMarkdown || '',
+        tableHeaders: Array.isArray(tp.tableHeaders) ? tp.tableHeaders.slice() : [],
+        tableRowCount: Array.isArray(tp.tableRows) ? tp.tableRows.length : 0,
+        cropRect: tp.formulaCropRect || toTopDown(tp.minX, tp.maxX, tp.minY, tp.maxY, 6),
+      };
+    }
+  }
+
+  // 2. Finalize unified Table Caption `chartMeta` (absorbing 0, 1, or multiple sub-tables)
+  for (const tc of tableCaptions) {
+    const cap = tc.para;
+    const matched = (tablesByCapId.get(cap.id) || []).slice().sort((a, b) => b.maxY - a.maxY || a.minX - b.minX);
+    const mdParts = matched.map((t) => String(t.tableMarkdown || '').trim()).filter(Boolean);
+    const allHeaders: string[] = [];
+    const seenH = new Set<string>();
+    let totalRows = 0;
+    for (const t of matched) {
+      totalRows += Array.isArray(t.tableRows) ? t.tableRows.length : 0;
+      for (const h of t.tableHeaders || []) {
+        const cleanH = String(h || '').trim();
+        if (cleanH && !seenH.has(cleanH)) {
+          seenH.add(cleanH);
+          allHeaders.push(cleanH);
+        }
+      }
+    }
+    const minX = Math.min(cap.minX, ...matched.map((t) => t.minX));
+    const maxX = Math.max(cap.maxX, ...matched.map((t) => t.maxX));
+    const minY = Math.min(cap.minY, ...matched.map((t) => t.minY));
+    const maxY = Math.max(cap.maxY, ...matched.map((t) => t.maxY));
+
+    // Absorb short sub-table header lines like `(a) YouTube-VOS (b) DAVIS 2017` sitting strictly between caption and matched tables
+    const subLabels: string[] = [];
+    if (matched.length > 0) {
+      for (const p of paras) {
+        if (p.id === cap.id || p.type !== 'body' || p.chartMeta || !isSubTableLabel(p)) continue;
+        const xOv = Math.min(p.maxX, maxX + 12) - Math.max(p.minX, minX - 12);
+        if (xOv > 12 && p.minY >= minY - 4 && p.maxY <= maxY + 4) {
+          subLabels.push(p.cleanText.trim());
+          p.chartMeta = {
+            kind: 'table',
+            label: tc.label,
+            captionText: cap.cleanText,
+            absorbedIntoParaId: cap.id,
+          };
+        }
+      }
+    }
+
+    const meta: ChartMeta = {
+      kind: 'table',
+      label: tc.label,
+      captionText: subLabels.length > 0 ? `${cap.cleanText}\n${subLabels.join(' | ')}` : cap.cleanText,
+      absorbedTableIds: matched.map((t) => t.id),
+      tableMarkdown: mdParts.join('\n\n'),
+      tableHeaders: allHeaders,
+      tableRowCount: totalRows,
+      cropRect: toTopDown(minX, maxX, minY, maxY, 8),
+    };
+    cap.chartMeta = meta;
+  }
+
+  // 3. Enrich every Figure/Chart Caption with internal `figure-label`s + bitmap/vector visual region `cropRect`
+  const figLabelsAll = paras.filter((p) => p.type === 'figure-label');
+  const pageImages = Array.isArray(vectors?.images) ? vectors.images : [];
+  const pageRects = (Array.isArray(vectors?.rects) ? vectors.rects : []).filter(
+    (r) => r.w < pageW * 0.95 && r.h < pageH * 0.88 && r.w >= 14 && r.h >= 12
+  );
+  const pageLinesH = (Array.isArray(vectors?.hLines) ? vectors.hLines : []).filter(
+    (ln) => ln.x2 - ln.x1 >= 18 && ln.y > bodyFontSize * 4.5 && ln.y < pageH - bodyFontSize * 4.2
+  );
+  const pageLinesV = (Array.isArray(vectors?.vLines) ? vectors.vLines : []).filter(
+    (ln) => ln.y2 - ln.y1 >= 18 && ln.y1 > bodyFontSize * 4.2 && ln.y2 < pageH - bodyFontSize * 4.0
+  );
+
+  for (const fc of figureCaptions) {
+    const cap = fc.para;
+    const capW = cap.maxX - cap.minX;
+    const isWide = capW >= pageW * 0.50 || Boolean(cap.section && cap.section.endsWith('_full'));
+    const bandX1 = isWide ? Math.min(cap.minX, 36) : Math.max(0, cap.minX - 28);
+    const bandX2 = isWide ? Math.max(cap.maxX, pageW - 36) : Math.min(pageW, cap.maxX + 28);
+
+    // Enclosing vector frames directly above the caption (e.g. side-by-side code/prompt boxes)
+    const figureFramesAbove = pageRects.filter(
+      (r) =>
+        r.w >= 55 &&
+        r.h >= 36 &&
+        r.x >= bandX1 - 24 &&
+        r.x + r.w <= bandX2 + 24 &&
+        r.y >= cap.maxY - 10 &&
+        r.y + r.h <= Math.min(pageH - 20, cap.maxY + 540)
+    );
+    const isInsideFigureFrame = (p: AcademicParagraph<TSpan>): boolean => {
+      const cx = (p.minX + p.maxX) / 2;
+      const cy = (p.minY + p.maxY) / 2;
+      return figureFramesAbove.some(
+        (r) => cx >= r.x - 4 && cx <= r.x + r.w + 4 && cy >= r.y - 4 && cy <= r.y + r.h + 4
+      );
+    };
+
+    // Ceiling above the figure caption: stop at the nearest obstructing prose/heading/title/caption/table/formula above
+    let ceilY = Math.min(pageH - 28, cap.maxY + 540);
+    for (const other of paras) {
+      if (
+        other.id === cap.id ||
+        other.type === 'figure-label' ||
+        other.type === 'noise' ||
+        other.type === 'footnote' ||
+        (other.type === 'metadata' && other.minY < pageH * 0.72) ||
+        (other.type === 'body' && isSubTableLabel(other)) ||
+        (other.type !== 'caption' && isInsideFigureFrame(other))
+      ) {
+        continue;
+      }
+      if (other.minY <= cap.maxY + 2) continue;
+      const xOv = Math.min(other.maxX, bandX2) - Math.max(other.minX, bandX1);
+      if (xOv <= Math.max(16, (bandX2 - bandX1) * 0.12)) continue;
+      if (other.minY < ceilY) ceilY = other.minY;
+    }
+
+    const collectInBand = (lowY: number, highY: number) => {
+      const matchedLabels = figLabelsAll
+        .filter((fl) => {
+          const xOv = Math.min(fl.maxX, bandX2 + 12) - Math.max(fl.minX, bandX1 - 12);
+          return xOv > 4 && fl.minY >= lowY - 6 && fl.maxY <= highY + 8;
+        })
+        .sort((a, b) => b.maxY - a.maxY || a.minX - b.minX);
+
+      const matchedImages = pageImages.filter((im) => {
+        const xOv = Math.min(im.x + im.w, bandX2 + 14) - Math.max(im.x, bandX1 - 14);
+        return xOv > 8 && im.y >= lowY - 12 && im.y + im.h <= highY + 12;
+      });
+
+      const matchedRects = pageRects.filter((r) => {
+        const xOv = Math.min(r.x + r.w, bandX2 + 10) - Math.max(r.x, bandX1 - 10);
+        // Reject invisible clip/form boxes extending far outside [lowY, highY] or bleeding past page margin
+        const withinBandX = r.x >= bandX1 - 24 && r.x + r.w <= bandX2 + 24;
+        return xOv > 8 && withinBandX && r.y >= lowY - 10 && r.y + r.h <= highY + 10;
+      });
+
+      const matchedH = pageLinesH.filter(
+        (ln) =>
+          ln.x1 >= bandX1 - 20 &&
+          ln.x2 <= bandX2 + 20 &&
+          Math.min(ln.x2, bandX2 + 8) - Math.max(ln.x1, bandX1 - 8) > 12 &&
+          ln.y >= lowY &&
+          ln.y <= highY
+      );
+      const matchedV = pageLinesV.filter(
+        (ln) => ln.x >= bandX1 - 12 && ln.x <= bandX2 + 12 && ln.y1 >= lowY - 8 && ln.y2 <= highY + 8
+      );
+
+      return { matchedLabels, matchedImages, matchedRects, matchedH, matchedV };
+    };
+
+    let region = collectInBand(cap.maxY - 4, ceilY);
+    const hasVisualAbove =
+      region.matchedLabels.length > 0 ||
+      region.matchedImages.length > 0 ||
+      region.matchedRects.length > 0 ||
+      region.matchedH.length + region.matchedV.length >= 2;
+
+    // Fallback: if nothing visual above the caption, check directly below (rare caption-above-figure layout)
+    if (!hasVisualAbove) {
+      let floorY = Math.max(32, cap.minY - 380);
+      for (const other of paras) {
+        if (other.id === cap.id || other.type === 'figure-label' || other.type === 'noise' || other.type === 'footnote') {
+          continue;
+        }
+        if (other.maxY >= cap.minY - 2) continue;
+        const xOv = Math.min(other.maxX, bandX2) - Math.max(other.minX, bandX1);
+        if (xOv <= Math.max(16, (bandX2 - bandX1) * 0.12)) continue;
+        if (other.maxY > floorY) floorY = other.maxY;
+      }
+      const below = collectInBand(floorY, cap.minY + 4);
+      if (below.matchedImages.length > 0 || below.matchedLabels.length > 0 || below.matchedRects.length > 0) {
+        region = below;
+      }
+    }
+
+    let minX = cap.minX;
+    let maxX = cap.maxX;
+    let minY = cap.minY;
+    let maxY = cap.maxY;
+
+    for (const fl of region.matchedLabels) {
+      minX = Math.min(minX, fl.minX);
+      maxX = Math.max(maxX, fl.maxX);
+      minY = Math.min(minY, fl.minY);
+      maxY = Math.max(maxY, fl.maxY);
+    }
+    for (const im of region.matchedImages) {
+      minX = Math.min(minX, im.x);
+      maxX = Math.max(maxX, im.x + im.w);
+      minY = Math.min(minY, im.y);
+      maxY = Math.max(maxY, im.y + im.h);
+    }
+    for (const r of region.matchedRects) {
+      minX = Math.min(minX, r.x);
+      maxX = Math.max(maxX, r.x + r.w);
+      minY = Math.min(minY, r.y);
+      maxY = Math.max(maxY, r.y + r.h);
+    }
+    for (const ln of region.matchedH) {
+      minX = Math.min(minX, ln.x1);
+      maxX = Math.max(maxX, ln.x2);
+      minY = Math.min(minY, ln.y);
+      maxY = Math.max(maxY, ln.y);
+    }
+    for (const ln of region.matchedV) {
+      minX = Math.min(minX, ln.x);
+      maxX = Math.max(maxX, ln.x);
+      minY = Math.min(minY, ln.y1);
+      maxY = Math.max(maxY, ln.y2);
+    }
+
+    // Deduplicate extracted figure-label texts in top-down reading order
+    const dedupLabels: string[] = [];
+    const seenLab = new Set<string>();
+    for (const fl of region.matchedLabels) {
+      const txt = String(fl.cleanText || '').replace(/\s+/g, ' ').trim();
+      if (!txt || txt.length < 2) continue;
+      // Skip pure garbage control/punctuation strings
+      if (!/[\p{L}\p{N}]/u.test(txt)) continue;
+      if (!seenLab.has(txt)) {
+        seenLab.add(txt);
+        dedupLabels.push(txt);
+        if (dedupLabels.length >= 60) break;
+      }
+    }
+
+    // Absorb stray short diagram labels or framed figure paragraphs sitting strictly inside the figure visual span
+    if (maxY > cap.maxY + 24) {
+      for (const other of paras) {
+        if (other.id === cap.id || other.chartMeta) continue;
+        if (
+          (other.type === 'metadata' && other.minY < pageH * 0.72 && !/@|University|Institute|Research|Lab|Department/i.test(other.cleanText)) ||
+          (other.type === 'body' && isSubTableLabel(other)) ||
+          (other.type !== 'caption' && isInsideFigureFrame(other))
+        ) {
+          const xOv = Math.min(other.maxX, maxX + 12) - Math.max(other.minX, minX - 12);
+          if (xOv > 8 && other.minY >= cap.maxY - 4 && other.maxY <= maxY + 4) {
+            const txt = String(other.cleanText || '').replace(/\s+/g, ' ').trim();
+            if (txt && !seenLab.has(txt)) {
+              seenLab.add(txt);
+              dedupLabels.push(txt);
+            }
+            other.chartMeta = {
+              kind: 'figure',
+              label: fc.label,
+              captionText: cap.cleanText,
+              absorbedIntoParaId: cap.id,
+            };
+          }
+        }
+      }
+    }
+
+    cap.chartMeta = {
+      kind: 'figure',
+      label: fc.label,
+      captionText: cap.cleanText,
+      figureLabels: dedupLabels,
+      cropRect: toTopDown(minX, maxX, minY, maxY, 8),
+    };
+  }
 }

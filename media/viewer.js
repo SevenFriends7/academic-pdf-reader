@@ -141,14 +141,27 @@
   let formulaModelEnabled = false;
   /** 本地模型名（只用于标注与状态显示，识别本身在 sidecar 里） */
   let formulaModelName = 'PP-FormulaNet_plus-S';
-  /** v2.0 独立多模态视觉接口是否已就绪（供框选识别与一键视觉精校公式使用） */
+  /** v2.0 独立多模态视觉接口是否已就绪（供框选识别、公式精校与视觉图表解读使用） */
   let visionConfigured = false;
+  /** 是否已配置任意大模型 API Key（文本模型或视觉模型），用于判断是否可自动发起图表解读 */
+  let llmConfigured = true;
+  /** 翻页时是否自动为图/表卡片生成易懂解读（academicReader.autoExplainCharts，默认 true） */
+  let autoExplainCharts = true;
+  /** 是否对含图页启用视觉模型精准图表定位（academicReader.visionChartLocate，默认 true） */
+  let visionChartLocateEnabled = true;
+  /** 当前正在等待视觉图表定位返回的页码集合 */
+  const visionChartLocatePending = new Set();
+  /** 页码 → { requestId, timer, forceExplain } 用于超时兜底与强刷联动 */
+  const visionChartLocateReqMap = new Map();
   /** v2.0 PDF 框选截图识别控制器实例 */
   let snipToolCtrl = null;
   /** v2.0 每页 2D 空间版面与数学 AST 解析缓存 */
   const pageV2SolvedCache = new Map();
   /** v2.0 公式卡片「视觉精校 LaTeX」在途请求表 */
   const cardFormulaOcrPending = new Map();
+  /** v2.1 图表卡片「AI 流式解读」在途请求表与防重集合 */
+  const chartExplainPending = new Map();
+  const chartExplainInFlightKeys = new Set();
   /** 安全获取 window.AcademicV2（兼容 JSDOM 离线单测环境） */
   function getV2() {
     return typeof window !== 'undefined' && window.AcademicV2 ? window.AcademicV2 : null;
@@ -861,12 +874,26 @@
         if (msg.formulaModelName) formulaModelName = String(msg.formulaModelName);
         // 视觉模型名（换模型 → 每页视觉缓存判废重判，见 isUsableVisionCache）
         if (msg.visionModel !== undefined) configuredVisionModel = String(msg.visionModel || '');
+        if (msg.visionConfigured !== undefined) visionConfigured = !!msg.visionConfigured;
+        if (msg.llmConfigured !== undefined) llmConfigured = !!msg.llmConfigured;
+        if (msg.autoExplainCharts !== undefined) autoExplainCharts = msg.autoExplainCharts !== false;
+        if (msg.visionChartLocate !== undefined) visionChartLocateEnabled = msg.visionChartLocate !== false;
         // 译文卡片字号（用户设置 academicReader.translationFontSize）：首帧就按它渲染
         if (msg.transFontSize !== undefined) applyTransFontSize(msg.transFontSize);
         if (msg.paperData) {
           paperData = msg.paperData;
           // AI 答疑记录随论文数据一起回来（旧版没有这个字段）
           paperData.aiQa = Array.isArray(paperData.aiQa) ? paperData.aiQa : [];
+          // 图表解读缓存（持久化落盘，翻页/重开秒出）
+          paperData.chartExplanations =
+            paperData.chartExplanations && typeof paperData.chartExplanations === 'object'
+              ? paperData.chartExplanations
+              : {};
+          // 视觉图表精准定位缓存（按页持久化落盘）
+          paperData.visionCharts =
+            paperData.visionCharts && typeof paperData.visionCharts === 'object'
+              ? paperData.visionCharts
+              : {};
           // 恢复本文档历史 AI 问答为单一持续对话
           if (aiConversation.length === 0 && paperData.aiQa.length > 0) {
             paperData.aiQa.forEach(q => {
@@ -1020,6 +1047,36 @@
 
       case 'aiQuestionError': {
         handleAiQuestionError(msg);
+        break;
+      }
+
+      case 'chartExplainStart': {
+        handleChartExplainStart(msg);
+        break;
+      }
+
+      case 'chartExplainDelta': {
+        handleChartExplainDelta(msg);
+        break;
+      }
+
+      case 'chartExplainDone': {
+        handleChartExplainDone(msg);
+        break;
+      }
+
+      case 'chartExplainError': {
+        handleChartExplainError(msg);
+        break;
+      }
+
+      case 'visionChartLocateResult': {
+        handleVisionChartLocateResult(msg);
+        break;
+      }
+
+      case 'visionChartLocateError': {
+        handleVisionChartLocateError(msg);
         break;
       }
 
@@ -2760,7 +2817,22 @@
       if (typeof window !== 'undefined' && window.pdfjsLib && window.pdfjsLib.OPS) OPS = window.pdfjsLib.OPS;
     } catch { /* 离屏测试没有 window */ }
     if (!OPS) {
-      OPS = { save: 10, restore: 11, transform: 12, moveTo: 13, lineTo: 14, curveTo: 15, closePath: 18, rectangle: 19, constructPath: 91 };
+      OPS = {
+        save: 10,
+        restore: 11,
+        transform: 12,
+        moveTo: 13,
+        lineTo: 14,
+        curveTo: 15,
+        closePath: 18,
+        rectangle: 19,
+        paintFormXObjectBegin: 74,
+        paintFormXObjectEnd: 75,
+        paintImageMaskXObject: 83,
+        paintImageXObject: 85,
+        paintInlineImageXObject: 86,
+        constructPath: 91
+      };
     }
     const v2 = typeof getV2 === 'function' ? getV2() : (typeof window !== 'undefined' && window.AcademicV2 ? window.AcademicV2 : null);
     if (v2 && typeof v2.extractRawPageVectors === 'function') {
@@ -3024,16 +3096,44 @@
 
       let v2BodyCount = 0;
       paras.forEach(p => {
-        if (p.type === 'body') {
+        if (p.type === 'body' && !isAbsorbedChartPara(p)) {
           v2BodyCount++;
           p.bodyIndex = v2BodyCount;
         }
       });
 
-      currentParagraphs = paras;
       localParagraphsSnapshot = cloneParagraphs(paras);
       localParagraphsPage = pageNum;
+
+      const cachedVisionCharts =
+        visionChartLocateEnabled &&
+        paperData &&
+        paperData.visionCharts &&
+        paperData.visionCharts[String(pageNum)];
+      if (cachedVisionCharts && Array.isArray(cachedVisionCharts.charts)) {
+        if (cachedVisionCharts.charts.length > 0) {
+          applyVisionChartBoxes(pageNum, paras, cachedVisionCharts.charts, { pageW: pagePdfW, pageH: pagePdfH });
+          let reBody = 0;
+          paras.forEach(p => {
+            if (p.type === 'body' && !isAbsorbedChartPara(p)) {
+              reBody++;
+              p.bodyIndex = reBody;
+            }
+          });
+        }
+      } else if (
+        visionChartLocateEnabled &&
+        visionConfigured &&
+        pageMayHaveCharts(pageNum, paras)
+      ) {
+        visionChartLocatePending.add(pageNum);
+      }
+
+      currentParagraphs = paras;
       renderTranslationCards(pageNum, currentParagraphs);
+      if (visionChartLocatePending.has(pageNum)) {
+        void requestVisionChartLocate(pageNum, currentParagraphs, false);
+      }
 
       try {
         const engine = visionEngine;
@@ -6678,17 +6778,44 @@
         overlay.appendChild(mark);
       });
     } else {
-      // 聚焦整段
-      paraRects = getParagraphHighlightRects(para, pageWrapper);
-      paraRects.forEach(rect => {
-        const mark = document.createElement('div');
-        mark.className = 'focus-highlight-rect para-active';
-        mark.style.left = `${rect.left}px`;
-        mark.style.top = `${rect.top + 1}px`;
-        mark.style.width = `${rect.width}px`;
-        mark.style.height = `${Math.max(6, rect.height - 2)}px`;
-        overlay.appendChild(mark);
-      });
+      // 图表/表格卡片优先按完整 chartMeta.cropRect 在左侧原件上绘制清晰区域框
+      const chartMeta = isChartExplainPara(para) ? resolveChartMeta(para) : null;
+      const chartCrop = chartMeta && chartMeta.cropRect ? chartMeta.cropRect : null;
+      const canvasEl = pageWrapper.querySelector('canvas.pdf-canvas') || pageWrapper.querySelector('canvas');
+      const solved = pageV2SolvedCache.get(currentPage);
+      if (chartCrop && canvasEl && solved && solved.pageW > 0 && solved.pageH > 0) {
+        const cssW = canvasEl.offsetWidth || canvasEl.getBoundingClientRect().width || 0;
+        const cssH = canvasEl.offsetHeight || canvasEl.getBoundingClientRect().height || 0;
+        if (cssW > 0 && cssH > 0) {
+          const sx = cssW / solved.pageW;
+          const sy = cssH / solved.pageH;
+          const left = Math.max(0, chartCrop.x0 * sx);
+          const top = Math.max(0, chartCrop.y0 * sy);
+          const width = Math.max(24, (chartCrop.x1 - chartCrop.x0) * sx);
+          const height = Math.max(24, (chartCrop.y1 - chartCrop.y0) * sy);
+          const frame = document.createElement('div');
+          frame.className = 'focus-highlight-rect chart-region-frame';
+          frame.style.left = `${left}px`;
+          frame.style.top = `${top}px`;
+          frame.style.width = `${width}px`;
+          frame.style.height = `${height}px`;
+          overlay.appendChild(frame);
+          paraRects = [{ left, top, width, height }];
+        }
+      }
+      if (paraRects.length === 0) {
+        // 聚焦整段
+        paraRects = getParagraphHighlightRects(para, pageWrapper);
+        paraRects.forEach(rect => {
+          const mark = document.createElement('div');
+          mark.className = 'focus-highlight-rect para-active';
+          mark.style.left = `${rect.left}px`;
+          mark.style.top = `${rect.top + 1}px`;
+          mark.style.width = `${rect.width}px`;
+          mark.style.height = `${Math.max(6, rect.height - 2)}px`;
+          overlay.appendChild(mark);
+        });
+      }
     }
 
     // 绘制段落左侧指示色带
@@ -7161,15 +7288,1100 @@
     return !!para && (para.type === 'figure-label' || para.type === 'noise');
   }
 
+  /** 是否属于已被合并到父级图表卡片中的子表或子标题（避免右侧出现重复卡片） */
+  function isAbsorbedChartPara(para) {
+    return Boolean(
+      para &&
+      para.chartMeta &&
+      para.chartMeta.absorbedIntoParaId !== undefined &&
+      para.chartMeta.absorbedIntoParaId !== null
+    );
+  }
+
+  /** 解析段落对应的统一图表/表格元数据（兼容 v2 引擎与兜底旧版/视觉路径） */
+  function resolveChartMeta(para) {
+    if (!para || para.algorithm) return null;
+    if (para.chartMeta && typeof para.chartMeta === 'object') {
+      return para.chartMeta;
+    }
+    if (para.type === 'table') {
+      return {
+        kind: 'table',
+        label: '数据表格',
+        captionText: '',
+        tableMarkdown: String(para.tableMarkdown || '').trim(),
+        tableHeaders: Array.isArray(para.tableHeaders) ? para.tableHeaders.slice() : [],
+        tableRowCount: Array.isArray(para.tableRows) ? para.tableRows.length : 0,
+        cropRect: para.formulaCropRect || null
+      };
+    }
+    if (para.type === 'caption') {
+      const v2 = getV2();
+      let info = null;
+      if (v2 && typeof v2.parseChartCaptionInfo === 'function') {
+        info = v2.parseChartCaptionInfo(para.cleanText || '');
+      } else {
+        const txt = String(para.cleanText || '').replace(/\s+/g, ' ').trim();
+        const tm = /^((?:(?:Extended\s+Data|Supplement(?:ary|al)?|SI)\s+)?(?:Tab(?:le)?s?\.?\s*[A-Za-z]?[IVX\d]+(?:\.\d+)?|表\s*[A-Za-z]?\d+(?:\.\d+)?))\b/i.exec(txt);
+        if (tm) info = { kind: 'table', label: tm[1].trim() };
+        else {
+          const fm = /^((?:(?:Extended\s+Data|Supplement(?:ary|al)?|SI)\s+)?(?:Fig(?:ure)?s?\.?\s*[A-Za-z]?\d+(?:\.\d+)?|Chart\s*[A-Za-z]?\d+|Scheme\s*[A-Za-z]?\d+|Diagram\s*[A-Za-z]?\d+|图\s*[A-Za-z]?\d+(?:\.\d+)?))\b/i.exec(txt);
+          if (fm) info = { kind: 'figure', label: fm[1].trim() };
+        }
+      }
+      if (info) {
+        return {
+          kind: info.kind,
+          label: info.label,
+          captionText: String(para.cleanText || '').trim(),
+          figureLabels: [],
+          cropRect: null
+        };
+      }
+    }
+    return null;
+  }
+
+  /** 是否在右侧渲染为「图表解读」卡片（不再做生硬表格渲染或枯燥图注翻译） */
+  function isChartExplainPara(para) {
+    if (!para || para.algorithm || isAbsorbedChartPara(para)) return false;
+    return Boolean(resolveChartMeta(para));
+  }
+
+  /** 图表解读的内容指纹缓存键（视觉精准定位后使用 chart3vg 前缀，自动替换此前可能半截裁切生成的旧缓存） */
+  function getChartCacheKey(pageNum, para) {
+    const meta = resolveChartMeta(para);
+    if (!meta) return `chart2_${pageNum}_${para ? para.id : 0}`;
+    const prefix = meta.visionGrounded ? 'chart3vg' : 'chart2';
+    const basis = [
+      meta.kind,
+      meta.label,
+      meta.captionText || '',
+      meta.tableMarkdown || '',
+      Array.isArray(meta.figureLabels) ? meta.figureLabels.join('|') : ''
+    ].join('\n');
+    const sig = getParaSig(basis);
+    return sig ? `${prefix}_${pageNum}_${sig}` : `${prefix}_${pageNum}_${para ? para.id : 0}`;
+  }
+
+  /** 判断当前页是否可能包含图表或表格（纯文字页与仅含小图标/装饰线的页面直接跳过视觉定位，零额外开销） */
+  function pageMayHaveCharts(pageNum, paras) {
+    const list = Array.isArray(paras) ? paras : [];
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (!p) continue;
+      if (isChartExplainPara(p)) return true;
+      if (p.type === 'caption' || p.type === 'table' || p.type === 'figure-label') return true;
+    }
+    const solved = pageV2SolvedCache.get(pageNum);
+    if (solved && solved.vectors) {
+      const pw = solved.pageW || 612;
+      const ph = solved.pageH || 792;
+      if (
+        Array.isArray(solved.vectors.images) &&
+        solved.vectors.images.some(im => im && im.w >= 55 && im.h >= 42)
+      ) {
+        return true;
+      }
+      if (
+        Array.isArray(solved.vectors.rects) &&
+        solved.vectors.rects.filter(r => r && r.w >= 70 && r.h >= 45 && r.w < pw * 0.94 && r.h < ph * 0.85).length >= 2
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 将图表编号归一化为可比对键，例如 "Fig. 2" / "Figure 2" / "图 2" → "figure:2" */
+  function normalizeChartLabelKey(kind, label) {
+    const s = String(label || '').trim().toLowerCase();
+    const m = /(?:fig(?:ure)?s?\.?|图|tab(?:le)?s?\.?|表|chart|scheme|diagram)\s*([a-z]?(?:[ivx]+|\d+)(?:\.\d+)?)/i.exec(s);
+    const k = kind === 'table' || /^(?:tab|表)/i.test(s) ? 'table' : 'figure';
+    return m ? `${k}:${m[1].toLowerCase()}` : '';
+  }
+
   /**
-   * 不需要翻译的段落：图表标签、页眉页脚页码，以及**独立公式块**。
+   * 离屏绘制带 0–1000 外缘坐标标尺的整页缩略图（零外边距偏移，像素与整页 1:1 线性对应）。
+   * 供视觉模型读取精确图表/表格包围框，体积约 60~90KB，上传极快。
+   */
+  async function capturePageWithRulerDataUrl(pageNum) {
+    const solved = pageV2SolvedCache.get(pageNum);
+    let baseW = solved && solved.pageW > 0 ? solved.pageW : 0;
+    let baseH = solved && solved.pageH > 0 ? solved.pageH : 0;
+    let page = null;
+
+    if ((!baseW || !baseH) && pdfDoc) {
+      try {
+        page = await pdfDoc.getPage(pageNum);
+        const vp1 = page.getViewport({ scale: 1 });
+        baseW = vp1.width;
+        baseH = vp1.height;
+      } catch (e) {
+        return '';
+      }
+    }
+    if (!baseW || !baseH) return '';
+
+    const outW = 800;
+    const outH = Math.max(120, Math.round(outW * (baseH / baseW)));
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+
+    const wrap = document.getElementById(`pageWrapper_${pageNum}`);
+    const visibleCanvas = wrap ? wrap.querySelector('canvas.pdf-canvas') || wrap.querySelector('canvas') : null;
+    if (visibleCanvas && visibleCanvas.width >= 500 && visibleCanvas.height >= 500) {
+      ctx.drawImage(visibleCanvas, 0, 0, outW, outH);
+    } else if (pdfDoc) {
+      try {
+        if (!page) page = await pdfDoc.getPage(pageNum);
+        const vp = page.getViewport({ scale: outW / baseW });
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      } catch (e) {
+        return '';
+      }
+    } else {
+      return '';
+    }
+
+    // 叠加轻盈 0–1000 网格线与顶/左侧数字标尺（无边距偏移，直接读数即对应归一化坐标）
+    ctx.save();
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.16)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    for (let t = 100; t <= 900; t += 100) {
+      const gx = Math.round((t / 1000) * outW) + 0.5;
+      const gy = Math.round((t / 1000) * outH) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, outH);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, gy);
+      ctx.lineTo(outW, gy);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.font = 'bold 10px sans-serif';
+    ctx.textBaseline = 'top';
+    for (let t = 100; t <= 900; t += 100) {
+      const lbl = String(t);
+      const gx = Math.round((t / 1000) * outW);
+      const tw = ctx.measureText(lbl).width;
+      const tx = Math.max(2, Math.min(outW - tw - 4, gx - tw / 2));
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.fillRect(tx - 2, 1, tw + 4, 12);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText(lbl, tx, 2);
+
+      const gy = Math.round((t / 1000) * outH);
+      const ty = Math.max(14, Math.min(outH - 13, gy - 6));
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.fillRect(1, ty - 1, tw + 4, 12);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText(lbl, 3, ty);
+    }
+    ctx.restore();
+
+    try {
+      return canvas.toDataURL('image/jpeg', 0.82);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /**
+   * 将视觉模型返回的整页图表/表格框（0..1000）与本地 PDF 段落几何对齐：
+   * 1) 优先匹配已有图注/表格卡片，将其 cropRect 修正为完整覆盖视觉区域 + 图注；
+   * 2) 吸收误漏成正文的图内代码框/图例段落，避免右侧出现碎片卡片；
+   * 3) 若视觉发现本地漏掉的无图注图表，自动补建合成图表卡片。
+   */
+  function applyVisionChartBoxes(pageNum, paras, charts, pageDims) {
+    const result = { updatedChartIds: [], absorbedIds: [], addedCharts: false };
+    if (!Array.isArray(paras) || !Array.isArray(charts) || charts.length === 0) return result;
+
+    const solved = pageV2SolvedCache.get(pageNum);
+    const pageW = (pageDims && pageDims.pageW > 0) ? pageDims.pageW : (solved && solved.pageW > 0 ? solved.pageW : 612);
+    const pageH = (pageDims && pageDims.pageH > 0) ? pageDims.pageH : (solved && solved.pageH > 0 ? solved.pageH : 792);
+
+    const paraTopRect = (p) => {
+      if (!p || !Number.isFinite(p.minX) || !Number.isFinite(p.maxX) || !Number.isFinite(p.minY) || !Number.isFinite(p.maxY)) {
+        return null;
+      }
+      return {
+        x0: Math.max(0, p.minX),
+        y0: Math.max(0, pageH - p.maxY),
+        x1: Math.min(pageW, p.maxX),
+        y1: Math.min(pageH, pageH - p.minY)
+      };
+    };
+
+    const rectOverlap = (a, b) => {
+      const ix = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0));
+      const iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+      return { ix, iy, area: ix * iy };
+    };
+
+    const matchedPrimaryIds = new Set();
+
+    for (let ci = 0; ci < charts.length; ci++) {
+      const vc = charts[ci];
+      if (!vc || !Array.isArray(vc.box) || vc.box.length < 4) continue;
+      const vx0 = Math.max(0, Math.min(pageW, (Number(vc.box[0]) / 1000) * pageW));
+      const vy0 = Math.max(0, Math.min(pageH, (Number(vc.box[1]) / 1000) * pageH));
+      const vx1 = Math.max(0, Math.min(pageW, (Number(vc.box[2]) / 1000) * pageW));
+      const vy1 = Math.max(0, Math.min(pageH, (Number(vc.box[3]) / 1000) * pageH));
+      if (vx1 - vx0 < 24 || vy1 - vy0 < 16) continue;
+      const vRect = { x0: vx0, y0: vy0, x1: vx1, y1: vy1 };
+      const vKey = normalizeChartLabelKey(vc.kind, vc.label);
+
+      // 1. 查找最匹配的本地图表/图注/表格段落
+      const candidates = paras.filter(
+        p => p && !matchedPrimaryIds.has(p.id) && !isAbsorbedChartPara(p) && (isChartExplainPara(p) || p.type === 'caption' || p.type === 'table')
+      );
+      let primary = null;
+      if (vKey) {
+        primary = candidates.find(p => {
+          const m = resolveChartMeta(p);
+          const pKey = normalizeChartLabelKey(m ? m.kind : p.type, (m && m.label) || p.cleanText);
+          return pKey && pKey === vKey;
+        }) || null;
+      }
+      if (!primary) {
+        let bestScore = 0;
+        for (let i = 0; i < candidates.length; i++) {
+          const p = candidates[i];
+          const m = resolveChartMeta(p);
+          const pRect = (m && m.cropRect) || paraTopRect(p);
+          if (!pRect) continue;
+          const ov = rectOverlap(pRect, vRect);
+          const pW = Math.max(1, pRect.x1 - pRect.x0);
+          const pH = Math.max(1, pRect.y1 - pRect.y0);
+          const pArea = pW * pH;
+          const vArea = Math.max(1, (vRect.x1 - vRect.x0) * (vRect.y1 - vRect.y0));
+          const xFrac = ov.ix / Math.min(pW, vRect.x1 - vRect.x0);
+          const vGap = pRect.y1 < vRect.y0 ? vRect.y0 - pRect.y1 : (pRect.y0 > vRect.y1 ? pRect.y0 - vRect.y1 : 0);
+          let score = 0;
+          if (ov.area > 0) {
+            score = ov.area / Math.min(pArea, vArea) + ov.area / (pArea + vArea - ov.area);
+          } else if (vGap <= 28 && xFrac >= 0.25) {
+            score = 0.35 * xFrac * (1 - vGap / 32);
+          }
+          if (m && m.kind === vc.kind) score *= 1.15;
+          if (score > bestScore && score >= 0.12) {
+            bestScore = score;
+            primary = p;
+          }
+        }
+      }
+
+      if (primary) {
+        matchedPrimaryIds.add(primary.id);
+        const existingMeta = resolveChartMeta(primary) || {
+          kind: vc.kind === 'table' ? 'table' : 'figure',
+          label: vc.label || (vc.kind === 'table' ? '数据表格' : '图表'),
+          captionText: String(primary.cleanText || '').trim(),
+          figureLabels: []
+        };
+        const meta = Object.assign({}, existingMeta, {
+          figureLabels: Array.isArray(existingMeta.figureLabels) ? existingMeta.figureLabels.slice() : []
+        });
+        const capRect = paraTopRect(primary);
+
+        // 1a. 收集本地已精确量测的图注/子表边界（PDF 文本层 + 矢量线 0.1pt 精度），防止 VLM 标尺 ±15pt 抖动截断尾行或图注
+        const localRects = [];
+        if (capRect) localRects.push(capRect);
+        const absorbedIdSet = new Set(Array.isArray(existingMeta.absorbedTableIds) ? existingMeta.absorbedTableIds : []);
+        for (let pi = 0; pi < paras.length; pi++) {
+          const ap = paras[pi];
+          if (!ap || ap.id === primary.id) continue;
+          const belongsHere =
+            absorbedIdSet.has(ap.id) ||
+            (ap.chartMeta && ap.chartMeta.absorbedIntoParaId === primary.id);
+          if (!belongsHere) continue;
+          const ar = (ap.chartMeta && ap.chartMeta.cropRect) || ap.formulaCropRect || paraTopRect(ap);
+          if (ar) localRects.push(ar);
+        }
+        if (existingMeta.cropRect && (meta.kind === 'table' || absorbedIdSet.size > 0)) {
+          localRects.push(existingMeta.cropRect);
+        }
+        let localUnion = null;
+        for (let li = 0; li < localRects.length; li++) {
+          const lr = localRects[li];
+          if (!localUnion) {
+            localUnion = { x0: lr.x0, y0: lr.y0, x1: lr.x1, y1: lr.y1 };
+          } else {
+            localUnion.x0 = Math.min(localUnion.x0, lr.x0);
+            localUnion.y0 = Math.min(localUnion.y0, lr.y0);
+            localUnion.x1 = Math.max(localUnion.x1, lr.x1);
+            localUnion.y1 = Math.max(localUnion.y1, lr.y1);
+          }
+        }
+
+        let cx0 = vRect.x0;
+        let cy0 = vRect.y0;
+        let cx1 = vRect.x1;
+        let cy1 = vRect.y1;
+
+        if (localUnion) {
+          const lXOv = Math.min(localUnion.x1, vRect.x1 + 32) - Math.max(localUnion.x0, vRect.x0 - 32);
+          const lNearY = localUnion.y0 <= vRect.y1 + 48 && localUnion.y1 >= vRect.y0 - 48;
+          if (lXOv > 12 && lNearY) {
+            // 始终完整覆盖本地已验证的图注/表身/底线，绝不因视觉框偏短切掉表尾行（如 CaP-Agent0）
+            cx0 = Math.min(cx0, localUnion.x0);
+            cy0 = Math.min(cy0, localUnion.y0);
+            cx1 = Math.max(cx1, localUnion.x1);
+            cy1 = Math.max(cy1, localUnion.y1);
+            // 对本地已精确量测子表的表格，若视觉框水平仅轻微越界（<=24pt），收齐回本地表宽避免侵占邻栏
+            if (meta.kind === 'table' && absorbedIdSet.size > 0) {
+              if (cx0 < localUnion.x0 && localUnion.x0 - cx0 <= 24) cx0 = localUnion.x0;
+              if (cx1 > localUnion.x1 && cx1 - localUnion.x1 <= 24) cx1 = localUnion.x1;
+            }
+          }
+        }
+
+        // 1b. 双栏页单栏图表防跨栏溢出：若图注与本地表身均在单栏内，且视觉框仅轻微越过栏缝，紧贴栏缝收齐
+        const isTwoCol = Boolean(solved && solved.twoColumn && solved.gutterX > 0);
+        const gutterX = isTwoCol ? solved.gutterX : 0;
+        const anchorRect = localUnion || capRect;
+        if (isTwoCol && anchorRect) {
+          const anchorLeftCol = anchorRect.x1 <= gutterX + 6;
+          const anchorRightCol = anchorRect.x0 >= gutterX - 6;
+          const vW = Math.max(1, vRect.x1 - vRect.x0);
+          if (anchorLeftCol && cx1 > gutterX - 3 && (vRect.x1 - gutterX) / vW < 0.28) {
+            cx1 = Math.max(anchorRect.x1, gutterX - 4);
+          } else if (anchorRightCol && cx0 < gutterX + 3 && (gutterX - vRect.x0) / vW < 0.28) {
+            cx0 = Math.min(anchorRect.x0, gutterX + 4);
+          }
+        }
+
+        // 1c. 同栏相邻题注/标题硬边界：绝不侵入紧邻的另一张图表（如 Table 2 下方的 Table 3）
+        let upperLimitY = 0;
+        let lowerLimitY = pageH;
+        const anchorMidY = anchorRect ? (anchorRect.y0 + anchorRect.y1) / 2 : (cy0 + cy1) / 2;
+        for (let pi = 0; pi < paras.length; pi++) {
+          const op = paras[pi];
+          if (!op || op.id === primary.id || absorbedIdSet.has(op.id)) continue;
+          if (op.chartMeta && op.chartMeta.absorbedIntoParaId === primary.id) continue;
+          if (op.type !== 'caption' && op.type !== 'heading' && op.type !== 'title') continue;
+          const opRect = paraTopRect(op);
+          if (!opRect) continue;
+          const xOv = Math.min(opRect.x1, cx1) - Math.max(opRect.x0, cx0);
+          if (xOv <= Math.max(16, (cx1 - cx0) * 0.2)) continue;
+          if (opRect.y1 <= anchorMidY && opRect.y1 > upperLimitY) {
+            upperLimitY = Math.max(upperLimitY, opRect.y1 + 2);
+          } else if (opRect.y0 >= anchorMidY && opRect.y0 < lowerLimitY) {
+            lowerLimitY = Math.min(lowerLimitY, opRect.y0 - 2);
+          }
+        }
+
+        // 1d. PDF 矢量横线/图框/位图吸附（0.5pt 精度）：表底线或图框在视觉边 24pt 内自动向外贴齐
+        if (solved && solved.vectors) {
+          const snapTol = 24;
+          const hLines = Array.isArray(solved.vectors.hLines) ? solved.vectors.hLines : [];
+          for (let hi = 0; hi < hLines.length; hi++) {
+            const hl = hLines[hi];
+            const hy = pageH - hl.y;
+            const hlW = hl.x2 - hl.x1;
+            const xOv = Math.min(hl.x2, cx1 + 12) - Math.max(hl.x1, cx0 - 12);
+            if (hlW < 40 || xOv < Math.min(hlW, Math.max(1, cx1 - cx0)) * 0.5) continue;
+            if (hy > cy1 && hy <= cy1 + snapTol && hy <= lowerLimitY) {
+              cy1 = Math.max(cy1, hy + 1);
+            } else if (hy < cy0 && hy >= cy0 - snapTol && hy >= upperLimitY) {
+              cy0 = Math.min(cy0, hy - 1);
+            }
+          }
+          const vRects = Array.isArray(solved.vectors.rects) ? solved.vectors.rects : [];
+          const vImgs = Array.isArray(solved.vectors.images) ? solved.vectors.images : [];
+          const vBoxes = vRects.concat(vImgs);
+          for (let bi = 0; bi < vBoxes.length; bi++) {
+            const vb = vBoxes[bi];
+            if (!vb || vb.w < 40 || vb.h < 28 || vb.w >= pageW * 0.94 || vb.h >= pageH * 0.85) continue;
+            const bx0 = vb.x;
+            const bx1 = vb.x + vb.w;
+            const by0 = pageH - (vb.y + vb.h);
+            const by1 = pageH - vb.y;
+            const ov = rectOverlap({ x0: bx0, y0: by0, x1: bx1, y1: by1 }, { x0: cx0, y0: cy0, x1: cx1, y1: cy1 });
+            if (ov.area <= 0) continue;
+            const bArea = Math.max(1, vb.w * vb.h);
+            if (ov.area / bArea < 0.45) continue;
+            if (by0 >= upperLimitY && cy0 - by0 <= snapTol) cy0 = Math.min(cy0, by0);
+            if (by1 <= lowerLimitY && by1 - cy1 <= snapTol) cy1 = Math.max(cy1, by1);
+          }
+        }
+
+        if (cy0 < upperLimitY && upperLimitY < (anchorRect ? anchorRect.y0 : cy1)) cy0 = upperLimitY;
+        if (cy1 > lowerLimitY && lowerLimitY > (anchorRect ? anchorRect.y1 : cy0)) cy1 = lowerLimitY;
+
+        meta.cropRect = {
+          x0: Math.max(0, Math.floor(cx0 - 3)),
+          y0: Math.max(0, Math.floor(cy0 - 3)),
+          x1: Math.min(pageW, Math.ceil(cx1 + 3)),
+          y1: Math.min(pageH, Math.ceil(cy1 + 3))
+        };
+        meta.visionGrounded = true;
+        primary.chartMeta = meta;
+        delete primary._lastChartCropDataUrl;
+        result.updatedChartIds.push(primary.id);
+
+        // 2. 吸收被本地启发式误漏成独立正文的图内代码框/图例段落（严格限制必须主体位于视觉框内部）
+        const seenLabels = new Set(meta.figureLabels);
+        for (let pi = 0; pi < paras.length; pi++) {
+          const p = paras[pi];
+          if (!p || p.id === primary.id || matchedPrimaryIds.has(p.id) || isAbsorbedChartPara(p)) continue;
+          if (p.type === 'title' || p.type === 'abstract' || p.type === 'heading' || p.type === 'caption' || p.type === 'footnote') {
+            continue;
+          }
+          const pRect = paraTopRect(p);
+          if (!pRect) continue;
+          const pW = Math.max(1, pRect.x1 - pRect.x0);
+          const pH = Math.max(1, pRect.y1 - pRect.y0);
+          const ov = rectOverlap(pRect, meta.cropRect);
+          const yFrac = ov.iy / pH;
+          const xFrac = ov.ix / pW;
+          if (yFrac >= 0.62 && xFrac >= 0.55) {
+            if (p.type === 'table' && p.tableMarkdown) {
+              const md = String(p.tableMarkdown).trim();
+              if (md && !(meta.tableMarkdown || '').includes(md.slice(0, 40))) {
+                meta.tableMarkdown = meta.tableMarkdown ? `${meta.tableMarkdown}\n\n${md}` : md;
+              }
+            } else {
+              const snippet = String(p.cleanText || '').replace(/\s+/g, ' ').trim();
+              if (snippet && snippet.length >= 2 && !seenLabels.has(snippet) && meta.figureLabels.length < 60) {
+                seenLabels.add(snippet);
+                meta.figureLabels.push(snippet.slice(0, 140));
+              }
+            }
+            p.chartMeta = {
+              kind: meta.kind,
+              label: meta.label,
+              captionText: meta.captionText || '',
+              absorbedIntoParaId: primary.id
+            };
+            result.absorbedIds.push(p.id);
+          }
+        }
+      } else {
+        // 3. 视觉发现本地漏掉的无图注图表：先防误把大段正文或首页标题/作者元信息包进来
+        const coversProseOrMeta = paras.some(p => {
+          if (!p || isAbsorbedChartPara(p)) return false;
+          const isFrontMeta = p.type === 'title' || p.type === 'metadata' || p.type === 'abstract';
+          const isLongBody = p.type === 'body' && String(p.cleanText || '').trim().length >= 220;
+          if (!isFrontMeta && !isLongBody) return false;
+          const pRect = paraTopRect(p);
+          if (!pRect) return false;
+          const ov = rectOverlap(pRect, vRect);
+          const vArea = Math.max(1, (vRect.x1 - vRect.x0) * (vRect.y1 - vRect.y0));
+          const pArea = Math.max(1, (pRect.x1 - pRect.x0) * (pRect.y1 - pRect.y0));
+          return isFrontMeta ? ov.area / Math.min(vArea, pArea) >= 0.4 : ov.area / vArea >= 0.5;
+        });
+        if (coversProseOrMeta) continue;
+
+        const maxId = paras.reduce((acc, p) => Math.max(acc, Number(p && p.id) || 0), -1);
+        const synthId = maxId + 1;
+        const synthCrop = {
+          x0: Math.max(0, Math.floor(vRect.x0 - 4)),
+          y0: Math.max(0, Math.floor(vRect.y0 - 4)),
+          x1: Math.min(pageW, Math.ceil(vRect.x1 + 4)),
+          y1: Math.min(pageH, Math.ceil(vRect.y1 + 4))
+        };
+        const synthMeta = {
+          kind: vc.kind === 'table' ? 'table' : 'figure',
+          label: vc.label || (vc.kind === 'table' ? '数据表格' : '图表'),
+          captionText: '',
+          figureLabels: [],
+          cropRect: synthCrop,
+          visionGrounded: true
+        };
+        const synthPara = {
+          id: synthId,
+          type: synthMeta.kind === 'table' ? 'table' : 'caption',
+          cleanText: synthMeta.label,
+          translationText: '',
+          inlineMathTokens: [],
+          charMap: [],
+          rawSpans: [],
+          segments: [],
+          sentencesEn: [],
+          translation: '',
+          sentenceTranslations: [],
+          minX: synthCrop.x0,
+          maxX: synthCrop.x1,
+          minY: Math.max(0, pageH - synthCrop.y1),
+          maxY: Math.min(pageH, pageH - synthCrop.y0),
+          chartMeta: synthMeta
+        };
+
+        for (let pi = 0; pi < paras.length; pi++) {
+          const p = paras[pi];
+          if (!p || isAbsorbedChartPara(p) || p.type === 'title' || p.type === 'abstract' || p.type === 'heading' || p.type === 'caption' || p.type === 'footnote') {
+            continue;
+          }
+          const pRect = paraTopRect(p);
+          if (!pRect) continue;
+          const ov = rectOverlap(pRect, synthCrop);
+          if (ov.iy / Math.max(1, pRect.y1 - pRect.y0) >= 0.7 && ov.ix / Math.max(1, pRect.x1 - pRect.x0) >= 0.6) {
+            const snippet = String(p.cleanText || '').replace(/\s+/g, ' ').trim();
+            if (snippet && synthMeta.figureLabels.length < 40) synthMeta.figureLabels.push(snippet.slice(0, 140));
+            p.chartMeta = {
+              kind: synthMeta.kind,
+              label: synthMeta.label,
+              captionText: '',
+              absorbedIntoParaId: synthId
+            };
+            result.absorbedIds.push(p.id);
+          }
+        }
+
+        // 按从上到下阅读位置插入
+        let insertAt = paras.length;
+        for (let pi = 0; pi < paras.length; pi++) {
+          const p = paras[pi];
+          if (p && Number.isFinite(p.maxY) && p.maxY < synthPara.maxY) {
+            insertAt = pi;
+            break;
+          }
+        }
+        paras.splice(insertAt, 0, synthPara);
+        matchedPrimaryIds.add(synthId);
+        result.updatedChartIds.push(synthId);
+        result.addedCharts = true;
+      }
+    }
+    return result;
+  }
+
+  /** 启动当页未缓存的图表解读卡片（用于在视觉定位完成或失败后统一派发） */
+  function dispatchPendingChartExplains(pageNum, force = false) {
+    if (pageNum !== currentPage || !autoExplainCharts || !llmConfigured) return;
+    const targets = (currentParagraphs || []).filter(
+      p => isChartExplainPara(p) && (force || !findCachedChartExplanation(pageNum, p))
+    );
+    targets.forEach(cp => {
+      triggerChartExplain(pageNum, cp, force);
+    });
+  }
+
+  /** 发起视觉模型整页图表定位请求（带 14 秒安全超时，超时自动回退本地框绝不卡死） */
+  async function requestVisionChartLocate(pageNum, paras, force = false) {
+    const prev = visionChartLocateReqMap.get(pageNum);
+    if (prev && prev.timer) clearTimeout(prev.timer);
+
+    const requestId = `vloc_${pageNum}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    visionChartLocatePending.add(pageNum);
+
+    const safetyTimer = setTimeout(() => {
+      const cur = visionChartLocateReqMap.get(pageNum);
+      if (!cur || cur.requestId !== requestId) return;
+      visionChartLocateReqMap.delete(pageNum);
+      visionChartLocatePending.delete(pageNum);
+      dispatchPendingChartExplains(pageNum, cur.forceExplain);
+    }, 14000);
+
+    visionChartLocateReqMap.set(pageNum, { requestId, timer: safetyTimer, forceExplain: force === true });
+
+    const imageDataUrl = await capturePageWithRulerDataUrl(pageNum);
+    const curState = visionChartLocateReqMap.get(pageNum);
+    if (!curState || curState.requestId !== requestId) return;
+    if (!imageDataUrl) {
+      clearTimeout(curState.timer);
+      visionChartLocateReqMap.delete(pageNum);
+      visionChartLocatePending.delete(pageNum);
+      dispatchPendingChartExplains(pageNum, force === true);
+      return;
+    }
+
+    const hintLabels = (Array.isArray(paras) ? paras : [])
+      .filter(p => isChartExplainPara(p))
+      .map(p => {
+        const m = resolveChartMeta(p);
+        return m && m.label ? m.label : '';
+      })
+      .filter(Boolean)
+      .slice(0, 12);
+
+    vscode.postMessage({
+      type: 'requestVisionChartLocate',
+      requestId,
+      page: pageNum,
+      imageDataUrl,
+      hintLabels,
+      force: force === true
+    });
+  }
+
+  function handleVisionChartLocateResult(msg) {
+    const pageNum = Number(msg && msg.page);
+    if (!Number.isFinite(pageNum) || pageNum <= 0) return;
+    const req = visionChartLocateReqMap.get(pageNum);
+    const forceExplain = Boolean(req && req.forceExplain);
+    if (req && (!msg.requestId || req.requestId === msg.requestId)) {
+      if (req.timer) clearTimeout(req.timer);
+      visionChartLocateReqMap.delete(pageNum);
+    }
+    visionChartLocatePending.delete(pageNum);
+
+    const charts = Array.isArray(msg.charts) ? msg.charts : [];
+    paperData.visionCharts = paperData.visionCharts || {};
+    paperData.visionCharts[String(pageNum)] = {
+      charts,
+      model: String(msg.model || ''),
+      at: Date.now()
+    };
+
+    if (pageNum !== currentPage) return;
+
+    if (charts.length > 0 && Array.isArray(currentParagraphs) && currentParagraphs.length > 0) {
+      const applied = applyVisionChartBoxes(pageNum, currentParagraphs, charts);
+      if (applied.addedCharts) {
+        let reBody = 0;
+        currentParagraphs.forEach(p => {
+          if (p.type === 'body' && !isAbsorbedChartPara(p)) {
+            reBody++;
+            p.bodyIndex = reBody;
+          }
+        });
+        renderTranslationCards(pageNum, currentParagraphs);
+      } else {
+        if (applied.absorbedIds.length > 0) {
+          applied.absorbedIds.forEach(absId => {
+            const staleCard = document.getElementById(`transCard_${pageNum}_${absId}`);
+            if (staleCard) staleCard.remove();
+          });
+        }
+        // 同步刷新缓存命中或启动最新完整裁图的图表解读
+        if (autoExplainCharts && llmConfigured) {
+          currentParagraphs.forEach(cp => {
+            if (!isChartExplainPara(cp)) return;
+            const cached = !forceExplain ? findCachedChartExplanation(pageNum, cp) : null;
+            if (cached && cached.text) {
+              updateChartCardUi(pageNum, cp, { status: 'done', entry: cached });
+            } else {
+              triggerChartExplain(pageNum, cp, forceExplain);
+            }
+          });
+        }
+      }
+      archivePageParagraphs(pageNum, currentParagraphs);
+      // 若用户此刻正选中某张图表卡片，立即把左侧蓝框刷新为视觉修正后的完整边框
+      if (activeFocusPara) {
+        const focused = currentParagraphs.find(p => p && p.id === activeFocusPara.id);
+        if (focused && isChartExplainPara(focused)) {
+          focusParagraphOnPdf(focused);
+        }
+      }
+      return;
+    }
+
+    dispatchPendingChartExplains(pageNum, forceExplain);
+  }
+
+  function handleVisionChartLocateError(msg) {
+    const pageNum = Number(msg && msg.page);
+    if (!Number.isFinite(pageNum) || pageNum <= 0) return;
+    const req = visionChartLocateReqMap.get(pageNum);
+    const forceExplain = Boolean(req && req.forceExplain);
+    if (req && (!msg.requestId || req.requestId === msg.requestId)) {
+      if (req.timer) clearTimeout(req.timer);
+      visionChartLocateReqMap.delete(pageNum);
+    }
+    visionChartLocatePending.delete(pageNum);
+    console.warn(`[Viewer] 视觉图表定位失败 (page ${pageNum})，已回退本地边界:`, msg && msg.errorText);
+    dispatchPendingChartExplains(pageNum, forceExplain);
+  }
+
+  /** 查找当前图表的持久化 AI 解读缓存 */
+  function findCachedChartExplanation(pageNum, para) {
+    if (!paperData || !paperData.chartExplanations || typeof paperData.chartExplanations !== 'object') return null;
+    const key = getChartCacheKey(pageNum, para);
+    const entry = paperData.chartExplanations[key];
+    if (entry && typeof entry.text === 'string' && entry.text.trim()) return entry;
+    return null;
+  }
+
+  /**
+   * 为视觉多模态模型快速裁切图表/表格原图（PNG dataURL）。
+   * 优先直接从屏幕上已渲染的高清 PDF canvas 裁切（<5ms，零重渲染开销）；
+   * 画布尚未就绪或分辨率偏低时才走离屏 2× 渲染兜底。
+   */
+  async function cropChartImageDataUrl(pageNum, para) {
+    if (!para) return '';
+    if (para._lastChartCropDataUrl) return para._lastChartCropDataUrl;
+    const meta = resolveChartMeta(para);
+    const rect = meta && meta.cropRect ? meta.cropRect : null;
+    if (!rect || rect.x1 - rect.x0 < 12 || rect.y1 - rect.y0 < 12) return '';
+
+    const solved = pageV2SolvedCache.get(pageNum);
+    let baseW = solved && solved.pageW > 0 ? solved.pageW : 0;
+    let baseH = solved && solved.pageH > 0 ? solved.pageH : 0;
+    let page = null;
+    if ((!baseW || !baseH) && pdfDoc) {
+      try {
+        page = await pdfDoc.getPage(pageNum);
+        const vp1 = page.getViewport({ scale: 1 });
+        baseW = vp1.width;
+        baseH = vp1.height;
+      } catch (e) {
+        return '';
+      }
+    }
+    if (!baseW || !baseH) return '';
+
+    const cropFromSource = (srcCanvas) => {
+      const scaleX = srcCanvas.width / baseW;
+      const scaleY = srcCanvas.height / baseH;
+      const sx = Math.max(0, Math.floor(rect.x0 * scaleX));
+      const sy = Math.max(0, Math.floor(rect.y0 * scaleY));
+      const sw = Math.min(srcCanvas.width - sx, Math.ceil((rect.x1 - rect.x0) * scaleX));
+      const sh = Math.min(srcCanvas.height - sy, Math.ceil((rect.y1 - rect.y0) * scaleY));
+      if (sw < 16 || sh < 16) return '';
+      const maxDim = 1024;
+      const ratio = Math.max(sw, sh) > maxDim ? maxDim / Math.max(sw, sh) : 1;
+      const outW = Math.max(16, Math.round(sw * ratio));
+      const outH = Math.max(16, Math.round(sh * ratio));
+      const out = document.createElement('canvas');
+      out.width = outW;
+      out.height = outH;
+      const ctx = out.getContext('2d');
+      if (!ctx) return '';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+      try {
+        // JPEG 0.86 在 1024px 下对图表文字依然清晰，且体积仅为 PNG 的 1/8~1/12，显著加快识图上传与首字响应
+        return out.toDataURL('image/jpeg', 0.86);
+      } catch (e) {
+        return '';
+      }
+    };
+
+    const wrap = document.getElementById(`pageWrapper_${pageNum}`);
+    const visibleCanvas = wrap ? wrap.querySelector('canvas.pdf-canvas') || wrap.querySelector('canvas') : null;
+    if (visibleCanvas && visibleCanvas.width >= 700 && visibleCanvas.height >= 700) {
+      const fastUrl = cropFromSource(visibleCanvas);
+      if (fastUrl) {
+        para._lastChartCropDataUrl = fastUrl;
+        return fastUrl;
+      }
+    }
+
+    if (!pdfDoc) return '';
+    try {
+      if (!page) page = await pdfDoc.getPage(pageNum);
+      const longest = Math.max(baseW, baseH);
+      const scale = Math.min(2.0, 1600 / Math.max(1, longest));
+      const vp = page.getViewport({ scale });
+      const off = document.createElement('canvas');
+      off.width = Math.max(1, Math.ceil(vp.width));
+      off.height = Math.max(1, Math.ceil(vp.height));
+      const fctx = off.getContext('2d');
+      if (!fctx) return '';
+      fctx.fillStyle = '#ffffff';
+      fctx.fillRect(0, 0, off.width, off.height);
+      await page.render({ canvasContext: fctx, viewport: vp }).promise;
+      const url = cropFromSource(off);
+      if (url) para._lastChartCropDataUrl = url;
+      return url;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 收集同页与目标图表最相关的正文上下文（优先包含显式引用如 Fig. 2 / Table 1 的段落） */
+  function collectChartPageContext(para) {
+    const meta = resolveChartMeta(para);
+    const numMatch = meta && meta.label ? /(\d+(?:\.\d+)?|[IVX]+)\s*$/i.exec(meta.label) : null;
+    const refToken = numMatch ? numMatch[1] : '';
+    const refRe = refToken
+      ? new RegExp(`(?:Fig(?:ure)?s?\\.?|Tab(?:le)?s?\\.?|图|表)\\s*${refToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+      : null;
+
+    const prose = (currentParagraphs || []).filter(
+      p => p && p.id !== (para && para.id) && (p.type === 'body' || p.type === 'abstract' || p.type === 'heading') && !isAbsorbedChartPara(p) && p.cleanText
+    );
+    const prioritized = [];
+    const others = [];
+    prose.forEach(p => {
+      const txt = String(p.cleanText || '').trim();
+      if (!txt) return;
+      if (refRe && refRe.test(txt)) prioritized.push(txt);
+      else others.push(txt);
+    });
+    const combined = [...prioritized, ...others];
+    let out = '';
+    for (const chunk of combined) {
+      if (out.length + chunk.length + 2 > 3800) break;
+      out += (out ? '\n\n' : '') + chunk;
+    }
+    return out;
+  }
+
+  /** 发起单张图表的流式 AI 解读请求（自动复用缓存，支持多模态视觉或文本大模型无缝兜底） */
+  async function triggerChartExplain(pageNum, para, force = false) {
+    if (!para || !isChartExplainPara(para)) return;
+    const meta = resolveChartMeta(para);
+    if (!meta) return;
+    const cacheKey = getChartCacheKey(pageNum, para);
+
+    if (!force) {
+      const cached = findCachedChartExplanation(pageNum, para);
+      if (cached && cached.text) {
+        updateChartCardUi(pageNum, para, { status: 'done', entry: cached });
+        return;
+      }
+      if (chartExplainInFlightKeys.has(cacheKey)) return;
+    } else if (paperData && paperData.chartExplanations) {
+      delete paperData.chartExplanations[cacheKey];
+    }
+
+    const requestId = `chart_${pageNum}_${para.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    chartExplainInFlightKeys.add(cacheKey);
+    chartExplainPending.set(requestId, {
+      page: pageNum,
+      paraId: para.id,
+      cacheKey,
+      acc: '',
+      usedVision: false,
+      model: '',
+      renderTimer: null
+    });
+
+    updateChartCardUi(pageNum, para, { status: 'loading', label: meta.label });
+
+    // 若已配置视觉模型，自动快速截取图表原图一起送入多模态模型
+    let imageDataUrl = '';
+    if (visionConfigured) {
+      try {
+        imageDataUrl = await cropChartImageDataUrl(pageNum, para);
+      } catch (e) {
+        imageDataUrl = '';
+      }
+    }
+
+    const pageContext = collectChartPageContext(para);
+    vscode.postMessage({
+      type: 'requestChartExplain',
+      requestId,
+      page: pageNum,
+      paraIndex: para.id,
+      cacheKey,
+      kind: meta.kind,
+      label: meta.label,
+      captionText: meta.captionText || '',
+      tableMarkdown: meta.tableMarkdown || '',
+      figureLabels: Array.isArray(meta.figureLabels) ? meta.figureLabels : [],
+      pageContext,
+      fullText: wholePaperTextCache || '',
+      imageDataUrl,
+      force: force === true
+    });
+  }
+
+  /** 更新图表卡片状态栏与解读正文区（支持加载态、流式态、完成态、错误态） */
+  function updateChartCardUi(pageNum, para, state) {
+    if (!para || pageNum !== currentPage) return;
+    const bodyEl = document.getElementById(`chartExplainBody_${pageNum}_${para.id}`);
+    const statusEl = document.getElementById(`chartExplainStatus_${pageNum}_${para.id}`);
+    const meta = resolveChartMeta(para);
+    const label = (meta && meta.label) || '图表';
+
+    if (state.status === 'loading') {
+      if (statusEl) {
+        statusEl.style.display = 'none';
+        statusEl.innerHTML = '';
+      }
+      if (bodyEl) {
+        bodyEl.innerHTML = `
+          <div class="trans-skeleton-box active-loading">
+            <div class="skeleton-shimmer-line title-line"></div>
+            <div class="skeleton-shimmer-line text-line"></div>
+            <div class="skeleton-shimmer-line text-line short"></div>
+            <div class="skeleton-shimmer-tip"><span class="mini-spinner spinning"></span> 正在解读 ${escapeHtml(label)}...</div>
+          </div>`;
+      }
+      return;
+    }
+
+    if (state.status === 'streaming') {
+      if (statusEl) {
+        statusEl.style.display = 'none';
+        statusEl.innerHTML = '';
+      }
+      if (bodyEl && state.text) {
+        bodyEl.innerHTML = renderMarkdownToHtml(state.text);
+      }
+      return;
+    }
+
+    if (state.status === 'done' && state.entry) {
+      const entry = state.entry;
+      if (statusEl) {
+        statusEl.style.display = 'none';
+        statusEl.innerHTML = '';
+      }
+      if (bodyEl) {
+        bodyEl.innerHTML = renderMarkdownToHtml(entry.text);
+      }
+      const card = document.getElementById(`transCard_${pageNum}_${para.id}`);
+      if (card) {
+        card.querySelectorAll('.btn-chart-reexplain').forEach(b => {
+          b.classList.remove('is-loading');
+          b.disabled = false;
+          const icon = b.querySelector('.retrans-icon');
+          if (icon) icon.classList.remove('spinning');
+        });
+      }
+      return;
+    }
+
+    if (state.status === 'error') {
+      if (statusEl) {
+        statusEl.style.display = 'none';
+        statusEl.innerHTML = '';
+      }
+      if (bodyEl) {
+        const capPreview = meta && meta.captionText
+          ? `<div class="chart-fallback-caption">${escapeHtml(meta.captionText)}</div>`
+          : '';
+        const cfgBtn = state.needsConfig
+          ? `<button class="btn-chart-open-settings" type="button">配置 API</button>`
+          : '';
+        bodyEl.innerHTML = `
+          <div class="chart-explain-error-box">
+            <div class="error-msg">⚠️ ${escapeHtml(state.errorText || '图表解读失败，请重试。')}</div>
+            <div class="chart-explain-error-actions">
+              ${cfgBtn}
+              <button class="btn-chart-explain-now" data-para-id="${para.id}" type="button">重新解读</button>
+            </div>
+          </div>
+          ${capPreview}`;
+      }
+      const card = document.getElementById(`transCard_${pageNum}_${para.id}`);
+      if (card) {
+        card.querySelectorAll('.btn-chart-reexplain').forEach(b => {
+          b.classList.remove('is-loading');
+          b.disabled = false;
+          const icon = b.querySelector('.retrans-icon');
+          if (icon) icon.classList.remove('spinning');
+        });
+      }
+    }
+  }
+
+  function handleChartExplainStart(msg) {
+    const pending = chartExplainPending.get(msg.requestId);
+    if (!pending) return;
+    pending.usedVision = !!msg.usedVision;
+    pending.model = String(msg.model || '');
+    if (pending.page !== currentPage) return;
+    const para = (currentParagraphs || []).find(p => p && p.id === pending.paraId);
+    if (!para) return;
+    updateChartCardUi(pending.page, para, {
+      status: 'streaming',
+      text: pending.acc,
+      usedVision: pending.usedVision,
+      model: pending.model
+    });
+  }
+
+  function handleChartExplainDelta(msg) {
+    const pending = chartExplainPending.get(msg.requestId);
+    if (!pending) return;
+    pending.acc += String(msg.chunk || '');
+    if (pending.page !== currentPage) return;
+    if (pending.renderTimer) return;
+    pending.renderTimer = setTimeout(() => {
+      pending.renderTimer = null;
+      if (pending.page !== currentPage) return;
+      const para = (currentParagraphs || []).find(p => p && p.id === pending.paraId);
+      if (!para) return;
+      updateChartCardUi(pending.page, para, {
+        status: 'streaming',
+        text: pending.acc,
+        usedVision: pending.usedVision,
+        model: pending.model
+      });
+    }, 80);
+  }
+
+  function handleChartExplainDone(msg) {
+    const pending = chartExplainPending.get(msg.requestId);
+    if (pending) {
+      if (pending.renderTimer) clearTimeout(pending.renderTimer);
+      chartExplainPending.delete(msg.requestId);
+    }
+    const key = String(msg.cacheKey || (pending ? pending.cacheKey : ''));
+    if (key) chartExplainInFlightKeys.delete(key);
+
+    const text = String(msg.explanation || (pending ? pending.acc : '') || '').trim();
+    const entry = {
+      text,
+      model: String(msg.model || (pending ? pending.model : '') || ''),
+      usedVision: Boolean(msg.usedVision !== undefined ? msg.usedVision : pending && pending.usedVision),
+      at: Date.now()
+    };
+    if (key && text) {
+      paperData.chartExplanations = paperData.chartExplanations || {};
+      paperData.chartExplanations[key] = entry;
+    }
+
+    const pageNum = Number(msg.page || (pending ? pending.page : 0));
+    const paraId = msg.paraIndex !== undefined ? msg.paraIndex : (pending ? pending.paraId : -1);
+    if (pageNum === currentPage) {
+      const para = (currentParagraphs || []).find(p => p && p.id === paraId);
+      if (para) {
+        para.chartExplanation = text;
+        updateChartCardUi(pageNum, para, { status: 'done', entry });
+        archivePageParagraphs(pageNum, currentParagraphs);
+        if (currentRightView === 'article') {
+          const flowEl = document.getElementById(`flowTrans_${pageNum}_${para.id}`);
+          if (flowEl && text) flowEl.innerHTML = `<div class="markdown-body">${renderMarkdownToHtml(text)}</div>`;
+        }
+      }
+    }
+  }
+
+  function handleChartExplainError(msg) {
+    const pending = chartExplainPending.get(msg.requestId);
+    if (pending) {
+      if (pending.renderTimer) clearTimeout(pending.renderTimer);
+      chartExplainPending.delete(msg.requestId);
+    }
+    const key = String(msg.cacheKey || (pending ? pending.cacheKey : ''));
+    if (key) chartExplainInFlightKeys.delete(key);
+
+    const pageNum = Number(msg.page || (pending ? pending.page : 0));
+    const paraId = msg.paraIndex !== undefined ? msg.paraIndex : (pending ? pending.paraId : -1);
+    if (pageNum === currentPage) {
+      const para = (currentParagraphs || []).find(p => p && p.id === paraId);
+      if (para) {
+        updateChartCardUi(pageNum, para, {
+          status: 'error',
+          errorText: msg.errorText,
+          needsConfig: !!msg.needsConfig
+        });
+      }
+    }
+  }
+
+  /**
+   * 不需要走普通句子翻译的段落：图表标签、页眉页脚页码、独立公式块、以及**图表/表格解读卡片**。
    *
-   * 公式块没有散文可翻：送过去只会拿回原文残渣（"L cycle,t = L (Y ̂ t, Y t) …"），
-   * 然后卡片里显示成一坨英文——这正是用户看到的"完全不行"。
-   * 视觉模型给了 latex 的，卡片会把公式渲染出来（见 renderCardFormulaHtml）。
+   * 图表/表格类不再走逐句直译或丑陋的 Excel 表格渲染，而是统一走图表解读（triggerChartExplain）。
    */
   function isUntranslatablePara(para) {
-    return isFigureLabelPara(para) || (!!para && (para.type === 'formula' || para.type === 'table' || para.type === 'metadata' || !!para.algorithm));
+    return (
+      isFigureLabelPara(para) ||
+      isAbsorbedChartPara(para) ||
+      isChartExplainPara(para) ||
+      (!!para && (para.type === 'formula' || para.type === 'table' || para.type === 'metadata' || !!para.algorithm))
+    );
   }
 
   function isProperNounOrRefPara(para) {
@@ -7178,7 +8390,20 @@
     const t = String(para.cleanText || '').trim();
     if (!t) return false;
     if (/\S+@\S+\.\S+/.test(t)) return true;
-    if (/^\[\d{1,3}\]\s+[A-Z]/.test(t) && (/\b(?:19|20)\d{2}\b/.test(t) || /[A-Z]\.\s*[A-Z]\./.test(t))) return true;
+    if (/^(?:URL\s+)?(?:https?:\/\/\S+|www\.\S+|doi:\s*\S+)\.?$/i.test(t)) return true;
+    const hasUrl = /https?:\/\/\S+|www\.\S+/i.test(t);
+    const hasYear = /\b(?:19|20)\d{2}[a-d]?\b/.test(t);
+    const hasVenue =
+      /\b(?:et\s+al\.?|arXiv|Proc(?:eedings)?|Conference|Advances\s+in\s+Neural|Journal|Trans(?:actions)?|URL\b|pp\.|vol\.|revision\s+[0-9a-f]{5,})\b/i.test(
+        t
+      );
+    const authorInitPairs = (
+      t.match(/(?:^|[\s,(;])[A-Z][A-Za-z'-]{1,22},\s+(?:[A-Z]\.(?:\s*-\s*[A-Z]\.|\s+[A-Z]\.)?)/g) || []
+    ).length;
+    if (/^\[\d{1,3}\]\s+[A-Z]/.test(t) && (hasYear || hasVenue || authorInitPairs >= 1 || /[A-Z]\.\s*[A-Z]\./.test(t))) return true;
+    if (authorInitPairs >= 3) return true;
+    if (authorInitPairs >= 1 && (hasUrl || hasVenue || (hasYear && t.length <= 450))) return true;
+    if (hasUrl && (hasYear || hasVenue) && /^(?:URL\s+|[A-Z][A-Za-z0-9&.-]{1,24}(?:\s+[A-Z][A-Za-z0-9&.-]{1,20}){0,3}\.\s+)/.test(t)) return true;
     const stops = (t.match(/\b(?:the|a|an|is|are|was|were|be|been|we|our|this|that|these|those|which|with|for|from)\b/g) || []).length;
     const words = t.match(/[A-Za-z][A-Za-z'-]*/g) || [];
     const caps = words.filter(w => /^[A-Z]/.test(w)).length;
@@ -7299,13 +8524,20 @@
     try {
       const snapshot = (paras || [])
         .filter(p => p && typeof p.cleanText === 'string' && p.cleanText.trim())
-        .map(p => ({
+        .map(p => {
+          const chartMeta = isChartExplainPara(p) ? resolveChartMeta(p) : null;
+          const cachedChart = chartMeta ? findCachedChartExplanation(pageNum, p) : null;
+          return {
           id: p.id,
           // 纯公式/符号段在快照里标成 formula：导出时据此写"（公式/符号段落，无需翻译）"，
           // 而不是含混的"（本段尚未翻译）"——后者会让人以为翻译失败了。
           type: p.type === 'table' ? 'table' : (isFormulaLikePara(p) ? 'formula' : p.type || 'body'),
           cleanText: p.cleanText,
-          tableMarkdown: String(p.tableMarkdown || '').trim(),
+          tableMarkdown: String((chartMeta && chartMeta.tableMarkdown) || p.tableMarkdown || '').trim(),
+          chartExplanation: String((cachedChart && cachedChart.text) || p.chartExplanation || '').trim(),
+          chartLabel: chartMeta ? String(chartMeta.label || '') : '',
+          chartKind: chartMeta ? chartMeta.kind : undefined,
+          chartAbsorbed: isAbsorbedChartPara(p) || undefined,
           sentencesEn: (p.sentencesEn || []).map(s => ({ text: s.text })),
           // 【必须在这里解析】段落对象上的 translation 只有在"本次会话刚翻好"时才有值；
           // 命中缓存（重开插件再导出）时它是空的，译文其实躺在 paperData.translations 里。
@@ -7393,7 +8625,8 @@
           })(),
           // 记下缓存键，宿主可以据此**精确**回查（不必重算指纹、猜引擎标识）
           cacheKey: getParaCacheKey(pageNum, p)
-        }));
+        };
+        });
       if (snapshot.length === 0) return;
       pageParaArchive.set(pageNum, snapshot);
       syncPageArchive(pageNum, snapshot);
@@ -8633,7 +9866,13 @@
         charMap: (p.charMap || []).slice(),
         rawSpans: (p.rawSpans || []).slice(),
         sentencesEn: (p.sentencesEn || []).map(s => Object.assign({}, s)),
-        sentenceTranslations: (p.sentenceTranslations || []).slice()
+        sentenceTranslations: (p.sentenceTranslations || []).slice(),
+        chartMeta: p.chartMeta
+          ? Object.assign({}, p.chartMeta, {
+              figureLabels: Array.isArray(p.chartMeta.figureLabels) ? p.chartMeta.figureLabels.slice() : undefined,
+              cropRect: p.chartMeta.cropRect ? Object.assign({}, p.chartMeta.cropRect) : undefined
+            })
+          : undefined
       })
     );
   }
@@ -8946,8 +10185,18 @@
           }
           return visionInline.length ? applyInlineMathToMarkdown(s0, visionInline) : s0;
         };
+        if (para.chartAbsorbed || isAbsorbedChartPara(para)) {
+          return;
+        }
+        const chartExText = String(para.chartExplanation || '').trim();
+        const chartLbl = String(para.chartLabel || (para.chartMeta && para.chartMeta.label) || '').trim();
         const tableMd = String(para.tableMarkdown || '').trim();
-        if (para.type === 'table' && tableMd) {
+        if (chartExText) {
+          md += `**图表解读${chartLbl ? `（${chartLbl}）` : ''}**\n\n${chartExText}\n\n`;
+          if (sourceText) {
+            md += `<details><summary>原图注/表注</summary>\n\n${mdQuote(sourceText)}\n\n</details>\n\n`;
+          }
+        } else if (para.type === 'table' && tableMd) {
           md += `**表格（结构化提取）**\n\n${tableMd}\n\n`;
         } else if (para.algorithm) {
           md += `**算法伪代码**\n\n\`\`\`text\n${sourceText}\n\`\`\`\n\n`;
@@ -10298,43 +11547,112 @@
     `;
   }
 
-  /** 将 GFM / 结构化表格渲染为可横向滚动的语义化表格卡片。 */
-  function renderCardTableHtml(para) {
-    let headers = Array.isArray(para && para.tableHeaders) ? para.tableHeaders.slice() : [];
-    let rows = Array.isArray(para && para.tableRows) ? para.tableRows.slice() : [];
-    const mdText = String((para && para.tableMarkdown) || '').trim();
-    if ((!headers.length || !rows.length) && mdText) {
-      const mdLines = mdText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      const parseMdRow = line => line.replace(/^\||\|$/g, '').split('|').map(c => c.trim());
-      if (mdLines.length >= 2) {
-        headers = parseMdRow(mdLines[0]);
-        rows = mdLines
-          .slice(1)
-          .filter(line => !/^\|?(?:\s*:?-{2,}:?\s*\|?)+\s*$/.test(line))
-          .map(parseMdRow);
-      }
-    }
-    const tableBodyHtml = headers.length > 0
-      ? `
-        <div class="card-table-scroll">
-          <table class="card-structured-table">
-            <thead><tr>${headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>
-            <tbody>${rows.map(r => `<tr>${headers.map((_, ci) => `<td>${escapeHtml(String((r && r[ci]) || ''))}</td>`).join('')}</tr>`).join('')}</tbody>
-          </table>
-        </div>`
-      : `<pre class="card-table-fallback">${escapeHtml(mdText || (para && para.cleanText) || '')}</pre>`;
-    return `
-      <div class="card-table-block">
-        <div class="card-table-head">
-          <span class="card-table-label">结构化数据表格${rows.length ? `（${rows.length} 行 × ${headers.length} 列）` : ''}</span>
-          <div class="card-table-tools">
-            <button class="btn-table-ask" data-para-id="${para.id}" type="button" title="结合上下文解读这张表的核心指标与结论">AI 解读表格</button>
-            <button class="btn-table-copy-md" data-para-id="${para.id}" type="button" title="复制为 Markdown 表格">复制 Markdown</button>
+  /**
+   * 渲染「AI 图表/表格解读」卡片（彻底替代鸡肋的 Excel 风格表格和生硬图注直译）。
+   * 默认展示清晰易懂的 AI 解读（图注、表头、符号、结构与核心结论）；
+   * 原始图注与提取出的 Markdown/标签默认折叠收起，需要时可展开查看或复制。
+   */
+  function renderCardChartExplainHtml(pageNum, para, cachedExplain) {
+    const meta = resolveChartMeta(para) || {
+      kind: para && para.type === 'table' ? 'table' : 'figure',
+      label: para && para.type === 'table' ? '数据表格' : '图表',
+      captionText: String((para && para.cleanText) || '').trim(),
+      tableMarkdown: String((para && para.tableMarkdown) || '').trim(),
+      tableHeaders: Array.isArray(para && para.tableHeaders) ? para.tableHeaders.slice() : [],
+      tableRowCount: Array.isArray(para && para.tableRows) ? para.tableRows.length : 0,
+      figureLabels: []
+    };
+    const isTable = meta.kind === 'table';
+    const label = String(meta.label || (isTable ? '数据表格' : '图表')).trim();
+    const hasCached = Boolean(cachedExplain && cachedExplain.text && cachedExplain.text.trim());
+
+    let bodyHtml = '';
+    if (hasCached) {
+      bodyHtml = renderMarkdownToHtml(cachedExplain.text);
+    } else if (!llmConfigured) {
+      const capPreview = meta.captionText
+        ? `<div class="chart-fallback-caption">${escapeHtml(meta.captionText)}</div>`
+        : '';
+      bodyHtml = `
+        <div class="chart-explain-empty-box">
+          <div class="chart-explain-empty-tip">配置大模型 API Key（支持 DeepSeek V4.1 Flash 直接识图）后，将自动解读该${isTable ? '表格' : '图表'}。</div>
+          <div class="chart-explain-error-actions">
+            <button class="btn-chart-open-settings" type="button">配置 API</button>
+            <button class="btn-chart-explain-now" data-para-id="${para.id}" type="button">尝试解读</button>
           </div>
         </div>
-        ${tableBodyHtml}
+        ${capPreview}`;
+    } else if (!autoExplainCharts) {
+      const capPreview = meta.captionText
+        ? `<div class="chart-fallback-caption">${escapeHtml(meta.captionText)}</div>`
+        : '';
+      bodyHtml = `
+        <div class="chart-explain-manual-box">
+          <div class="chart-explain-manual-tip">已关闭自动解读图表，可按需点击下方按钮解读 ${escapeHtml(label)}。</div>
+          <button class="btn-chart-explain-now btn-chart-primary" data-para-id="${para.id}" type="button">解读${isTable ? '此表格' : '此图表'}</button>
+        </div>
+        ${capPreview}`;
+    } else {
+      const loadingTip = visionChartLocatePending.has(pageNum)
+        ? `正在定位并解读 ${escapeHtml(label)}...`
+        : `正在解读 ${escapeHtml(label)}...`;
+      bodyHtml = `
+        <div class="trans-skeleton-box active-loading">
+          <div class="skeleton-shimmer-line title-line"></div>
+          <div class="skeleton-shimmer-line text-line"></div>
+          <div class="skeleton-shimmer-line text-line short"></div>
+          <div class="skeleton-shimmer-tip"><span class="mini-spinner spinning"></span> ${loadingTip}</div>
+        </div>`;
+    }
+
+    const rawSections = [];
+    if (meta.captionText) {
+      rawSections.push(`
+        <div class="chart-raw-section">
+          <div class="chart-raw-label">原${isTable ? '表注' : '图注'} (Caption)</div>
+          <div class="chart-raw-caption">${escapeHtml(meta.captionText)}</div>
+        </div>`);
+    }
+    if (isTable && meta.tableMarkdown) {
+      rawSections.push(`
+        <div class="chart-raw-section">
+          <div class="chart-raw-head">
+            <span class="chart-raw-label">提取的表格原始数据${meta.tableRowCount ? `（约 ${meta.tableRowCount} 行）` : ''}</span>
+            <button class="btn-table-copy-md" data-para-id="${para.id}" type="button" title="复制提取的 Markdown 表格">复制 Markdown</button>
+          </div>
+          <pre class="card-chart-raw-pre">${escapeHtml(meta.tableMarkdown)}</pre>
+        </div>`);
+    }
+    if (!isTable && Array.isArray(meta.figureLabels) && meta.figureLabels.length > 0) {
+      rawSections.push(`
+        <div class="chart-raw-section">
+          <div class="chart-raw-label">图内识别标签</div>
+          <div class="chart-raw-labels">${meta.figureLabels.slice(0, 30).map(l => `<span class="chart-raw-label-chip">${escapeHtml(l)}</span>`).join('')}</div>
+        </div>`);
+    }
+
+    const rawDrawerHtml = rawSections.length > 0
+      ? `
+        <details class="card-chart-raw-details">
+          <summary>查看原始${isTable ? '表注与提取数据' : '图注与图内标签'}</summary>
+          <div class="card-chart-raw-content">${rawSections.join('')}</div>
+        </details>`
+      : '';
+
+    return `
+      <div class="card-chart-explain-block card-chart-${meta.kind}">
+        <div class="card-chart-status-bar" id="chartExplainStatus_${pageNum}_${para.id}" style="display: none;"></div>
+        <div class="card-chart-explain-body markdown-body" id="chartExplainBody_${pageNum}_${para.id}">
+          ${bodyHtml}
+        </div>
+        ${rawDrawerHtml}
       </div>
     `;
+  }
+
+  /** 兼容保留函数名：表格不再以丑陋 Excel 网格展示，统一委派给 AI 图表/表格解读卡片。 */
+  function renderCardTableHtml(para) {
+    return renderCardChartExplainHtml(currentPage, para, findCachedChartExplanation(currentPage, para));
   }
 
   /** 将算法伪代码段落渲染为等宽代码块卡片。 */
@@ -10560,16 +11878,19 @@
         (isFormulaLikePara(p) || isFormulaResiduePara(p)) && !showFormulaCard(p)
     );
 
-    // 这些段落**连卡片都不生成**。
-    // 否则第 6 页那类以图表为主的页面会变成一张满屏数字的"未翻译"卡片墙，
-    // 而且它们本来就不该出现在对照翻译视图里。
+    // 这些段落**连卡片都不生成**：
+    // 1. figure-label / noise / 装饰性碎片（其中 figure-label 已自动汇入对应图表卡片的 AI 解读上下文）
+    // 2. 已被合并进父级图表卡片的子表 / 子标题（isAbsorbedChartPara），彻底避免出现重复卡片
     const skippedFigure = paragraphs.filter(p => isFigureLabelPara(p) || isDecorativePara(p));
     const translatableParas = paragraphs.filter(
-      p => (p && (p.type === 'table' || !!p.algorithm)) ||
+      p => !isAbsorbedChartPara(p) && (
+        isChartExplainPara(p) ||
+        (p && !!p.algorithm) ||
         (!isFigureLabelPara(p) && !isDecorativePara(p) &&
         // 公式段本身要出公式卡片，不能被"公式碎片"翻译拦截误伤
         (p.type === 'formula' || !isFormulaResiduePara(p)) &&
         (!isFormulaLikePara(p) || showFormulaCard(p)))
+      )
     );
 
     if (translatableParas.length === 0) {
@@ -10615,20 +11936,28 @@
     }
 
     translatableParas.forEach((para) => {
-      const cacheKey = getParaCacheKey(pageNum, para);
-      const cachedTrans = findCachedTranslation(pageNum, para);
-      const cachedSentences = findCachedSentences(pageNum, para);
+      const isChartCard = isChartExplainPara(para);
+      const chartMeta = isChartCard ? resolveChartMeta(para) : null;
+      const cachedChartExplain = isChartCard ? findCachedChartExplanation(pageNum, para) : null;
+      const cachedTrans = isChartCard ? '' : findCachedTranslation(pageNum, para);
+      const cachedSentences = isChartCard ? null : findCachedSentences(pageNum, para);
 
       const card = document.createElement('div');
-      card.className = 'trans-card';
+      card.className = isChartCard ? `trans-card trans-card-chart trans-card-chart-${chartMeta.kind}` : 'trans-card';
       card.id = `transCard_${pageNum}_${para.id}`;
       card.setAttribute('data-para-id', para.id);
 
       let metaLabel = '';
-      if (para.type === 'body' && !para.algorithm) {
+      if (isChartCard && chartMeta) {
+        metaLabel = `<span class="chart-id-chip">${escapeHtml(chartMeta.label)}</span>`;
+      } else if (para.type === 'body' && !para.algorithm) {
         metaLabel = `<span class="para-index-tag">正文 第 ${para.bodyIndex || (para.id + 1)} 段</span>`;
       }
-      const typeTag = para.algorithm ? typeBadgeMap.algorithm : (typeBadgeMap[para.type] || '');
+      const typeTag = isChartCard && chartMeta
+        ? (chartMeta.kind === 'table'
+            ? '<span class="para-type-tag type-chart-table">表格解读</span>'
+            : '<span class="para-type-tag type-chart-figure">图表解读</span>')
+        : (para.algorithm ? typeBadgeMap.algorithm : (typeBadgeMap[para.type] || ''));
       /*
        * 跨页续接标记。
        *
@@ -10637,39 +11966,57 @@
        * 但它们不在本页的文字层里，点首句高亮时只有属于本页的后半截会被框住。
        * 不标出来，读者会以为卡片里的原文和左侧页面显示的不是同一段。
        */
-      const continuedTag = para.continuedFromPage
+      const continuedTag = !isChartCard && para.continuedFromPage
         ? `<span class="para-type-tag type-continued" title="句首承接第 ${para.continuedFromPage} 页末句；左侧本页只显示属于本页的那部分">⟵ 承接第 ${para.continuedFromPage} 页</span>`
         : '';
 
-      card.innerHTML = `
-        <div class="trans-card-header">
-          <div class="para-meta">
-            ${metaLabel}
-            ${typeTag}
-            ${continuedTag}
-          </div>
-          <div class="card-actions">
-            <div class="view-mode-pill">
-              <button class="btn-card-mode btn-mode-sentence active" title="逐句双语对照精读模式">逐句精读</button>
-              <button class="btn-card-mode btn-mode-paragraph" title="连贯全文通读模式">连贯段落</button>
+      if (isChartCard) {
+        card.innerHTML = `
+          <div class="trans-card-header trans-card-header-chart">
+            <div class="para-meta">
+              ${typeTag}
+              ${metaLabel}
             </div>
-            <button class="btn-card-action btn-locate" title="在左侧原件中居中定位">定位</button>
-            <button class="btn-card-action btn-card-ai" title="针对此段向 AI 提问 (快捷键: Q)">问AI</button>
-            <button class="btn-card-action btn-card-note" title="为此段落添加文献笔记">笔记</button>
-            <button class="btn-card-action btn-copy-card-zh" title="复制中文译文（未翻译时自动翻译）">译文</button>
-            <button class="btn-card-action btn-copy-card-en" title="复制英文原文">原文</button>
-            <button class="btn-card-action btn-retranslate" title="使用大模型重新翻译此段"><span class="retrans-icon">↻</span> 重译</button>
+            <div class="card-actions">
+              <button class="btn-card-action btn-locate" title="在左侧原件中框选定位此图表">定位</button>
+              <button class="btn-card-action btn-card-ai" title="结合此图表与全文上下文继续提问">提问</button>
+              <button class="btn-card-action btn-card-note" title="为此图表添加文献笔记">笔记</button>
+              <button class="btn-card-action btn-copy-chart-explain" title="复制解读内容">复制</button>
+              <button class="btn-card-action btn-chart-reexplain" title="重新解读此图表"><span class="retrans-icon">↻</span> 重解</button>
+            </div>
           </div>
-        </div>
+          <div class="trans-sentence-pairs trans-chart-container" id="sentencePairs_${pageNum}_${para.id}">
+            ${renderCardChartExplainHtml(pageNum, para, cachedChartExplain)}
+          </div>
+        `;
+      } else {
+        card.innerHTML = `
+          <div class="trans-card-header">
+            <div class="para-meta">
+              ${metaLabel}
+              ${typeTag}
+              ${continuedTag}
+            </div>
+            <div class="card-actions">
+              <div class="view-mode-pill">
+                <button class="btn-card-mode btn-mode-sentence active" title="逐句双语对照精读模式">逐句精读</button>
+                <button class="btn-card-mode btn-mode-paragraph" title="连贯全文通读模式">连贯段落</button>
+              </div>
+              <button class="btn-card-action btn-locate" title="在左侧原件中居中定位">定位</button>
+              <button class="btn-card-action btn-card-ai" title="针对此段向 AI 提问 (快捷键: Q)">问AI</button>
+              <button class="btn-card-action btn-card-note" title="为此段落添加文献笔记">笔记</button>
+              <button class="btn-card-action btn-copy-card-zh" title="复制中文译文（未翻译时自动翻译）">译文</button>
+              <button class="btn-card-action btn-copy-card-en" title="复制英文原文">原文</button>
+              <button class="btn-card-action btn-retranslate" title="使用大模型重新翻译此段"><span class="retrans-icon">↻</span> 重译</button>
+            </div>
+          </div>
 
-        <!-- 混排段落正文里的行内公式由 KaTeX 精准渲染，卡片中公式符号栏已按需去除 -->
+          <!-- 混排段落正文里的行内公式由 KaTeX 精准渲染，卡片中公式符号栏已按需去除 -->
 
-        <!-- 模式 A: 逐句双语精读对照模式 (默认推荐，精准对齐) -->
-        <div class="trans-sentence-pairs" id="sentencePairs_${pageNum}_${para.id}">
-          ${
-            para.type === 'table'
-              ? renderCardTableHtml(para)
-              : para.algorithm
+          <!-- 模式 A: 逐句双语精读对照模式 (默认推荐，精准对齐) -->
+          <div class="trans-sentence-pairs" id="sentencePairs_${pageNum}_${para.id}">
+            ${
+              para.algorithm
                 ? renderCardAlgorithmHtml(para)
                 : para.type === 'metadata'
                   ? renderCardMetadataHtml(para)
@@ -10678,80 +12025,85 @@
                     : para.type === 'formula' && (hasLatex(para) || canCropFormula(para))
                       ? renderCardFormulaHtml(para)
                       : renderSentencePairsHtml(para, cachedTrans, cachedSentences)
-          }
-        </div>
-
-        <!-- 模式 B: 连贯段落模式 (清晰区分英中双栏/双模块) -->
-        <div class="trans-fluid-block" id="fluidBlock_${pageNum}_${para.id}" style="display: none;">
-          <div class="fluid-section-panel fluid-panel-en">
-            <div class="fluid-section-header">
-              <div class="fluid-header-left">
-                <span class="fluid-badge fluid-badge-en">EN</span>
-                <span class="fluid-title">英文原文</span>
-              </div>
-              <div class="fluid-header-tools">
-                <button class="btn-mini-tool btn-fluid-copy-en" title="复制英文原文">复制</button>
-                <button class="btn-mini-tool btn-fluid-locate" title="在原件中定位此段">定位</button>
-              </div>
-            </div>
-            <div class="trans-original" title="点击句子可单独在原件聚焦此句">${formatOriginalParagraph(para)}</div>
+            }
           </div>
 
-          <div class="fluid-section-panel fluid-panel-zh">
-            <div class="fluid-section-header">
-              <div class="fluid-header-left">
-                <span class="fluid-badge fluid-badge-zh">CN</span>
-                <span class="fluid-title">中文学术精译</span>
+          <!-- 模式 B: 连贯段落模式 (清晰区分英中双栏/双模块) -->
+          <div class="trans-fluid-block" id="fluidBlock_${pageNum}_${para.id}" style="display: none;">
+            <div class="fluid-section-panel fluid-panel-en">
+              <div class="fluid-section-header">
+                <div class="fluid-header-left">
+                  <span class="fluid-badge fluid-badge-en">EN</span>
+                  <span class="fluid-title">英文原文</span>
+                </div>
+                <div class="fluid-header-tools">
+                  <button class="btn-mini-tool btn-fluid-copy-en" title="复制英文原文">复制</button>
+                  <button class="btn-mini-tool btn-fluid-locate" title="在原件中定位此段">定位</button>
+                </div>
               </div>
-              <div class="fluid-header-tools">
-                <button class="btn-mini-tool btn-fluid-copy-zh" title="复制中文译文">复制</button>
-                <button class="btn-mini-tool btn-fluid-retrans" title="使用大模型重新翻译此段"><span class="retrans-icon">↻</span> 重译</button>
-              </div>
+              <div class="trans-original" title="点击句子可单独在原件聚焦此句">${formatOriginalParagraph(para)}</div>
             </div>
-            <div class="trans-translated" id="transText_${pageNum}_${para.id}" title="点击任意中文句子可在原件精准聚焦对应英文原句">
-              ${
-                isFigureLabelPara(para)
-                  ? `<div class="trans-skip-note">图表内部标签，未翻译</div>`
-                  : para.type === 'metadata' && !cachedTrans
-                    ? `<div class="trans-skip-note">作者/机构元信息，保留原文（无需翻译）</div>`
-                    : cachedTrans
-                      ? formatTranslatedParagraph(cachedTrans, para)
-                      : `
-                <div class="trans-skeleton-box active-loading">
-                  <div class="skeleton-shimmer-line text-line"></div>
-                  <div class="skeleton-shimmer-line text-line short"></div>
-                  <div class="skeleton-shimmer-tip"><span class="mini-spinner spinning"></span> 正在翻译...</div>
-                </div>`
-              }
+
+            <div class="fluid-section-panel fluid-panel-zh">
+              <div class="fluid-section-header">
+                <div class="fluid-header-left">
+                  <span class="fluid-badge fluid-badge-zh">CN</span>
+                  <span class="fluid-title">中文学术精译</span>
+                </div>
+                <div class="fluid-header-tools">
+                  <button class="btn-mini-tool btn-fluid-copy-zh" title="复制中文译文">复制</button>
+                  <button class="btn-mini-tool btn-fluid-retrans" title="使用大模型重新翻译此段"><span class="retrans-icon">↻</span> 重译</button>
+                </div>
+              </div>
+              <div class="trans-translated" id="transText_${pageNum}_${para.id}" title="点击任意中文句子可在原件精准聚焦对应英文原句">
+                ${
+                  isFigureLabelPara(para)
+                    ? `<div class="trans-skip-note">图表内部标签，未翻译</div>`
+                    : para.type === 'metadata' && !cachedTrans
+                      ? `<div class="trans-skip-note">作者/机构元信息，保留原文（无需翻译）</div>`
+                      : cachedTrans
+                        ? formatTranslatedParagraph(cachedTrans, para)
+                        : `
+                  <div class="trans-skeleton-box active-loading">
+                    <div class="skeleton-shimmer-line text-line"></div>
+                    <div class="skeleton-shimmer-line text-line short"></div>
+                    <div class="skeleton-shimmer-tip"><span class="mini-spinner spinning"></span> 正在翻译...</div>
+                  </div>`
+                }
+              </div>
             </div>
           </div>
-        </div>
-      `;
+        `;
+      }
 
-      // 绑定视图模式切换
+      // 绑定视图模式切换（图表解读卡片不显示逐句/连贯切换）
       const btnModeSentence = card.querySelector('.btn-mode-sentence');
       const btnModeParagraph = card.querySelector('.btn-mode-paragraph');
       const sentencePairsView = card.querySelector('.trans-sentence-pairs');
       const fluidBlockView = card.querySelector('.trans-fluid-block');
 
-      btnModeSentence.addEventListener('click', (e) => {
-        e.stopPropagation();
-        btnModeSentence.classList.add('active');
-        btnModeParagraph.classList.remove('active');
-        sentencePairsView.style.display = 'flex';
-        fluidBlockView.style.display = 'none';
-      });
+      if (btnModeSentence && btnModeParagraph && sentencePairsView && fluidBlockView) {
+        btnModeSentence.addEventListener('click', (e) => {
+          e.stopPropagation();
+          btnModeSentence.classList.add('active');
+          btnModeParagraph.classList.remove('active');
+          sentencePairsView.style.display = 'flex';
+          fluidBlockView.style.display = 'none';
+        });
 
-      btnModeParagraph.addEventListener('click', (e) => {
-        e.stopPropagation();
-        btnModeParagraph.classList.add('active');
-        btnModeSentence.classList.remove('active');
-        sentencePairsView.style.display = 'none';
-        fluidBlockView.style.display = 'flex';
-      });
+        btnModeParagraph.addEventListener('click', (e) => {
+          e.stopPropagation();
+          btnModeParagraph.classList.add('active');
+          btnModeSentence.classList.remove('active');
+          sentencePairsView.style.display = 'none';
+          fluidBlockView.style.display = 'flex';
+        });
+      }
 
       // 逐句精读行点击事件委托：点击任意句对（无论点中文还是英文），100% 精准高亮对应英文句！
       sentencePairsView.addEventListener('click', (e) => {
+        // 图表解读卡片内部按钮、折叠抽屉（details/summary）不触发整卡跳转冲突
+        if (e.target.closest('button, summary, details, a')) return;
         /*
          * 图表内部标签的"展开/收起"必须**先**处理并吃掉事件：
          * 否则会继续走到下面的句对高亮分支，点一下"展开"顺带在 PDF 上闪一次高亮（用户会以为点错了）。
@@ -10831,32 +12183,34 @@
       });
 
       // 连贯段落视图点击事件：点击中文或英文句子，双向 100% 精准联动对应原文与高亮！
-      fluidBlockView.addEventListener('click', (e) => {
-        const enSpan = e.target.closest('.en-sentence');
-        const zhSpan = e.target.closest('.zh-sentence');
-        const targetSpan = enSpan || zhSpan;
-        if (targetSpan) {
-          e.stopPropagation();
-          const sentIdx = parseInt(targetSpan.getAttribute('data-sent-idx'), 10);
-          clearSentenceHighlights();
-          if (activeHighlightCard) {
-            activeHighlightCard.classList.remove('highlight-active');
-            activeHighlightCard.classList.remove('trans-flash-highlight');
-            activeHighlightCard = null;
-          }
-          targetSpan.classList.add('sentence-matched');
-          const twin = enSpan
-            ? card.querySelector(`.zh-sentence[data-sent-idx="${sentIdx}"]`)
-            : card.querySelector(`.en-sentence[data-sent-idx="${sentIdx}"]`);
-          if (twin) twin.classList.add('sentence-matched');
+      if (fluidBlockView) {
+        fluidBlockView.addEventListener('click', (e) => {
+          const enSpan = e.target.closest('.en-sentence');
+          const zhSpan = e.target.closest('.zh-sentence');
+          const targetSpan = enSpan || zhSpan;
+          if (targetSpan) {
+            e.stopPropagation();
+            const sentIdx = parseInt(targetSpan.getAttribute('data-sent-idx'), 10);
+            clearSentenceHighlights();
+            if (activeHighlightCard) {
+              activeHighlightCard.classList.remove('highlight-active');
+              activeHighlightCard.classList.remove('trans-flash-highlight');
+              activeHighlightCard = null;
+            }
+            targetSpan.classList.add('sentence-matched');
+            const twin = enSpan
+              ? card.querySelector(`.zh-sentence[data-sent-idx="${sentIdx}"]`)
+              : card.querySelector(`.en-sentence[data-sent-idx="${sentIdx}"]`);
+            if (twin) twin.classList.add('sentence-matched');
 
-          focusParagraphOnPdf(para, sentIdx);
-        } else {
-          highlightCard(card);
-          clearSentenceHighlights();
-          focusParagraphOnPdf(para);
-        }
-      });
+            focusParagraphOnPdf(para, sentIdx);
+          } else {
+            highlightCard(card);
+            clearSentenceHighlights();
+            focusParagraphOnPdf(para);
+          }
+        });
+      }
 
       // 卡片通用定位按钮
       card.querySelector('.btn-locate').addEventListener('click', (e) => {
@@ -10958,8 +12312,37 @@
       // 绑定头部按钮
       const btnAi = card.querySelector('.btn-card-ai');
       if (btnAi) {
-        btnAi.addEventListener('click', (e) => {
+        btnAi.addEventListener('click', async (e) => {
           e.stopPropagation();
+          if (isChartCard && chartMeta) {
+            const cachedEx = findCachedChartExplanation(pageNum, para);
+            let imgUrl = '';
+            if (visionConfigured) {
+              try {
+                imgUrl = await cropChartImageDataUrl(pageNum, para);
+              } catch (err) {
+                imgUrl = '';
+              }
+            }
+            const contextPieces = [
+              `【${chartMeta.label}】`,
+              chartMeta.captionText ? `原图注/表注：\n${chartMeta.captionText}` : '',
+              chartMeta.tableMarkdown ? `表格数据：\n${chartMeta.tableMarkdown}` : '',
+              Array.isArray(chartMeta.figureLabels) && chartMeta.figureLabels.length > 0
+                ? `图内标签：${chartMeta.figureLabels.join(' | ')}`
+                : '',
+              cachedEx && cachedEx.text ? `已有解读：\n${cachedEx.text}` : ''
+            ].filter(Boolean);
+            openAiAssistantModal({
+              selectedText: `${chartMeta.label}${chartMeta.captionText ? ` — ${chartMeta.captionText}` : ''}`.slice(0, 600),
+              contextText: contextPieces.join('\n\n'),
+              page: pageNum,
+              focusPara: para,
+              images: imgUrl && visionConfigured ? [imgUrl] : [],
+              noteType: '疑难待查'
+            });
+            return;
+          }
           // 公式段落的提问默认就聚焦公式本身：问题模板换成"逐符号 + 小例子"，
           // 并显式交出 focusPara，让 collectFocusMath 取到规范 LaTeX（modelLatex || visionLatex）。
           const isFormulaPara = para.type === 'formula' || !!getCanonicalBlockLatex(para);
@@ -10970,6 +12353,36 @@
             focusPara: para,
             noteType: isFormulaPara ? '公式' : '疑难待查'
           });
+        });
+      }
+
+      const btnCopyChartExplain = card.querySelector('.btn-copy-chart-explain');
+      if (btnCopyChartExplain) {
+        btnCopyChartExplain.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          const cachedEx = findCachedChartExplanation(pageNum, target);
+          const copyText = (cachedEx && cachedEx.text) || (chartMeta && chartMeta.captionText) || target.cleanText || '';
+          if (copyText) {
+            navigator.clipboard
+              .writeText(copyText)
+              .then(() => showReaderToast(cachedEx && cachedEx.text ? '已复制图表解读' : '已复制原始图注'))
+              .catch(() => showReaderToast('复制失败，请手动复制'));
+          }
+        });
+      }
+
+      const btnChartReexplain = card.querySelector('.btn-chart-reexplain');
+      if (btnChartReexplain) {
+        btnChartReexplain.addEventListener('click', (e) => {
+          e.stopPropagation();
+          btnChartReexplain.classList.add('is-loading');
+          btnChartReexplain.disabled = true;
+          const icon = btnChartReexplain.querySelector('.retrans-icon');
+          if (icon) icon.classList.add('spinning');
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          delete target._lastChartCropDataUrl;
+          triggerChartExplain(pageNum, target, true);
         });
       }
 
@@ -11080,7 +12493,8 @@
         if (copyTableMdBtn) {
           e.stopPropagation();
           const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
-          const md = String(target.tableMarkdown || target.cleanText || '').trim();
+          const targetMeta = resolveChartMeta(target);
+          const md = String((targetMeta && targetMeta.tableMarkdown) || target.tableMarkdown || target.cleanText || '').trim();
           if (md) {
             navigator.clipboard
               .writeText(md)
@@ -11089,11 +12503,40 @@
           }
           return;
         }
+        const explainNowBtn = e.target.closest('.btn-chart-explain-now');
+        if (explainNowBtn) {
+          e.stopPropagation();
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          delete target._lastChartCropDataUrl;
+          triggerChartExplain(pageNum, target, true);
+          return;
+        }
+        const visionUpgradeBtn = e.target.closest('.btn-chart-vision-upgrade');
+        if (visionUpgradeBtn) {
+          e.stopPropagation();
+          const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
+          delete target._lastChartCropDataUrl;
+          triggerChartExplain(pageNum, target, true);
+          return;
+        }
+        const visionTipBtn = e.target.closest('.btn-chart-vision-tip');
+        if (visionTipBtn) {
+          e.stopPropagation();
+          vscode.postMessage({ type: 'openVisionSettings' });
+          return;
+        }
+        const chartOpenSettingsBtn = e.target.closest('.btn-chart-open-settings');
+        if (chartOpenSettingsBtn) {
+          e.stopPropagation();
+          vscode.postMessage({ type: 'openSettings' });
+          return;
+        }
         const askTableBtn = e.target.closest('.btn-table-ask');
         if (askTableBtn) {
           e.stopPropagation();
           const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
-          const md = String(target.tableMarkdown || target.cleanText || '').trim();
+          const targetMeta = resolveChartMeta(target);
+          const md = String((targetMeta && targetMeta.tableMarkdown) || target.tableMarkdown || target.cleanText || '').trim();
           openAiAssistantModal({
             selectedText: md.slice(0, 1200),
             contextText: md,
@@ -11147,13 +12590,28 @@
         if (locateMetaBtn) {
           e.stopPropagation();
           const target = currentParagraphs.find(pp => pp && pp.id === para.id) || para;
-          focusParagraphOnPdf(pageNum, target);
+          focusParagraphOnPdf(target);
           return;
         }
       });
 
       dom.transListContainer.appendChild(card);
     });
+
+    // 自动并发触发本页未缓存的图表/表格解读卡片（若正在等待视觉定位图表框，则待定位回包后再用完整裁图派发）
+    if (autoExplainCharts && llmConfigured && !visionChartLocatePending.has(pageNum)) {
+      const unCachedCharts = translatableParas.filter(
+        p => isChartExplainPara(p) && !findCachedChartExplanation(pageNum, p)
+      );
+      if (unCachedCharts.length > 0) {
+        setTimeout(() => {
+          if (currentPage !== pageNum || visionChartLocatePending.has(pageNum)) return;
+          unCachedCharts.forEach(cp => {
+            triggerChartExplain(pageNum, cp, false);
+          });
+        }, 60);
+      }
+    }
 
     // 智能并发平滑翻译队列
     // 这里放 6 路是为了让扩展侧有机会把请求合并成一次 API 调用
@@ -11233,23 +12691,41 @@
     };
 
     paragraphs.forEach((para, idx) => {
-      const cachedTrans = findCachedTranslation(pageNum, para);
+      if (isFigureLabelPara(para) || isAbsorbedChartPara(para)) return;
+      const isChart = isChartExplainPara(para);
+      const chartMeta = isChart ? resolveChartMeta(para) : null;
+      const cachedChart = isChart ? findCachedChartExplanation(pageNum, para) : null;
+      const cachedTrans = isChart ? '' : findCachedTranslation(pageNum, para);
 
       const section = document.createElement('div');
-      section.className = 'article-section-card';
+      section.className = isChart ? 'article-section-card article-section-chart' : 'article-section-card';
+
+      const tagLabel = isChart && chartMeta
+        ? `${chartMeta.kind === 'table' ? '表格解读' : '图表解读'} · ${escapeHtml(chartMeta.label)}`
+        : (typeBadgeMap[para.type] || `段落 #${idx + 1}`);
+      const enHtml = isChart && chartMeta
+        ? (chartMeta.captionText ? `<div class="chart-fallback-caption">${escapeHtml(chartMeta.captionText)}</div>` : '')
+        : `<div class="article-section-en">${renderParaEnHtml(para.cleanText, para)}</div>`;
+      const zhHtml = isChart
+        ? (cachedChart && cachedChart.text
+            ? `<div class="markdown-body">${renderMarkdownToHtml(cachedChart.text)}</div>`
+            : `<span class="trans-loading"><span class="mini-spinner"></span> 正在解读...</span>`)
+        : (cachedTrans
+            ? renderZhWithMath(cachedTrans, para)
+            : `<span class="trans-loading"><span class="mini-spinner"></span> 正在请求翻译...</span>`);
 
       section.innerHTML = `
         <div class="article-section-header">
-          <span class="article-section-tag">${typeBadgeMap[para.type] || `段落 #${idx + 1}`}</span>
+          <span class="article-section-tag">${tagLabel}</span>
           <div class="card-actions">
             <button class="btn-card-action btn-locate-flow" title="在左侧原件中居中定位">定位</button>
             <button class="btn-card-action btn-copy-flow-en" title="复制英文">原文</button>
-            <button class="btn-card-action btn-copy-flow-zh" title="复制中文">译文</button>
+            <button class="btn-card-action btn-copy-flow-zh" title="${isChart ? '复制解读' : '复制中文'}">${isChart ? '解读' : '译文'}</button>
           </div>
         </div>
-        <div class="article-section-en">${renderParaEnHtml(para.cleanText, para)}</div>
+        ${enHtml}
         <div class="article-section-zh" id="flowTrans_${pageNum}_${para.id}">
-          ${cachedTrans ? renderZhWithMath(cachedTrans, para) : `<span class="trans-loading"><span class="mini-spinner"></span> 正在请求翻译...</span>`}
+          ${zhHtml}
         </div>
       `;
 
@@ -11258,11 +12734,19 @@
       });
 
       section.querySelector('.btn-copy-flow-en').addEventListener('click', () => {
-        navigator.clipboard.writeText(para.cleanText);
+        navigator.clipboard.writeText((chartMeta && chartMeta.captionText) || para.cleanText || '');
         vscode.postMessage({ type: 'showInfo', message: '已复制英文原文到剪贴板' });
       });
 
       section.querySelector('.btn-copy-flow-zh').addEventListener('click', () => {
+        if (isChart) {
+          const ex = findCachedChartExplanation(pageNum, para);
+          if (ex && ex.text) {
+            navigator.clipboard.writeText(ex.text);
+            vscode.postMessage({ type: 'showInfo', message: '已复制图表解读到剪贴板' });
+          }
+          return;
+        }
         const curTrans = findCachedTranslation(pageNum, para);
         if (curTrans) {
           const v2Copy = getV2();
@@ -11491,11 +12975,20 @@
      * 公式片段送过去又会被宿主当成非叙述内容原样返回；前者会让卡片永远转圈。
      * 这里先挡掉，并给用户一个明确的"未翻译"说明。
      */
+    // 图表/表格卡片改走 AI 深度解读，绝不进入普通翻译队列
+    if (isAbsorbedChartPara(para) || isChartExplainPara(para)) {
+      if (isChartExplainPara(para)) {
+        triggerChartExplain(pageNum, para, force);
+      }
+      if (typeof window._academicTransNext === 'function') window._academicTransNext();
+      return;
+    }
+
     const translateText = String(para.cleanText || '').trim();
     if (!translateText || para.type === 'table' || para.algorithm || (para.type === 'metadata' && !force) || isFormulaLikePara(para) || isFormulaResiduePara(para)) {
       translationRetryCount.delete(getParaCacheKey(pageNum, para));
       const skipMsg = para.type === 'table'
-        ? '结构化表格内容，已按表格渲染（无需翻译）'
+        ? '图表/表格内容，已改由图表解读卡片展示（无需逐句翻译）'
         : para.algorithm
           ? '算法伪代码内容，已按代码块展示（无需翻译）'
           : para.type === 'metadata'
@@ -14958,9 +16451,11 @@
   dom.translateAllBtn.addEventListener('click', () => {
     switchTab('trans');
     if (!currentParagraphs || currentParagraphs.length === 0) return;
-    vscode.postMessage({ type: 'showInfo', message: `正在使用大模型并行翻译第 ${currentPage} 页所有段落...` });
+    vscode.postMessage({ type: 'showInfo', message: `正在使用大模型并行翻译正文并解读第 ${currentPage} 页图表...` });
     currentParagraphs.forEach((para) => {
-      if (!isUntranslatablePara(para) && !isFormulaLikePara(para)) {
+      if (isChartExplainPara(para)) {
+        triggerChartExplain(currentPage, para, false);
+      } else if (!isUntranslatablePara(para) && !isFormulaLikePara(para)) {
         triggerParagraphTranslate(currentPage, para, false);
       }
     });
@@ -14973,9 +16468,29 @@
   dom.refreshTransBtn.addEventListener('click', () => {
     switchTab('trans');
     if (!currentParagraphs || currentParagraphs.length === 0) return;
-    vscode.postMessage({ type: 'showInfo', message: `正在重新翻译第 ${currentPage} 页所有段落...` });
+    vscode.postMessage({ type: 'showInfo', message: `正在重新翻译第 ${currentPage} 页正文并重解图表...` });
+    const willRelocate =
+      visionChartLocateEnabled &&
+      visionConfigured &&
+      pageMayHaveCharts(currentPage, currentParagraphs);
+    if (willRelocate) {
+      if (paperData && paperData.visionCharts) {
+        delete paperData.visionCharts[String(currentPage)];
+      }
+      if (localParagraphsPage === currentPage && localParagraphsSnapshot && localParagraphsSnapshot.length > 0) {
+        currentParagraphs = cloneParagraphs(localParagraphsSnapshot);
+        visionChartLocatePending.add(currentPage);
+        renderTranslationCards(currentPage, currentParagraphs);
+      }
+      void requestVisionChartLocate(currentPage, currentParagraphs, true);
+    }
     currentParagraphs.forEach((para) => {
-      if (!isUntranslatablePara(para) && !isFormulaLikePara(para)) {
+      if (isChartExplainPara(para)) {
+        if (!willRelocate) {
+          delete para._lastChartCropDataUrl;
+          triggerChartExplain(currentPage, para, true);
+        }
+      } else if (!isUntranslatablePara(para) && !isFormulaLikePara(para)) {
         triggerParagraphTranslate(currentPage, para, true);
       }
     });
@@ -15279,7 +16794,7 @@ let aiPresetQuestion = '';
    * 能不能渲染再由 canRenderMath（真 KaTeX）兜底。
    */
   function looksLikeMathCodeSpan(raw) {
-    const t = String(raw == null ? '' : raw).trim();
+    const t = decodeMathEntities(raw).trim();
     if (!t || t.length > 90) return false; // 太长 → 多半是代码/引用
     if (/[\n\r]/.test(t)) return false; // 多行 → 代码块残留
     if (/\b(const|let|var|function|return|import|export|require|class|def|sudo|npm|npx|pip|conda|git|node|python|pwsh|powershell|bash|docker|curl|wget|json|yaml|http|https)\b/i.test(t)) {
@@ -15290,6 +16805,11 @@ let aiPresetQuestion = '';
     if (/(^|\s)(\.\/|\/\/|~\/|[A-Za-z]:\\)/.test(t)) return false; // 路径
     if (/[\u4e00-\u9fff]/.test(t)) return false; // 中文 → 是说明文字，不是公式
     if (/^[a-z]+( [a-z]+){1,}$/.test(t)) return false; // 连续小写单词 → 散文/命令
+    if (/[a-z]{2,}_[a-z]{2,}/.test(t)) return false; // snake_case 程序标识符（open_gripper / lift_pos / best_grasp_cam）
+    if (/[A-Za-z]_[a-z]{3,}/.test(t)) return false; // 无花括号长词下标实为变量名（z_approach），合法 LaTeX 写成 z_{approach}
+    if (/[A-Za-z_]\w*\.[A-Za-z_]\w*/.test(t)) return false; // 属性/方法调用（np.argmax / R.from_matrix）
+    if (/"[^"]*"/.test(t) || /(?:^|[\s(,=])'[^']{2,}'/.test(t)) return false; // 字符串字面量（"red cube"），不影响 V' 导数撇号
+    if (/[a-z_]{3,}\s*\(\s*\)/.test(t)) return false; // 无参函数调用（open_gripper() / reset()）
     return true;
   }
 
@@ -15994,7 +17514,14 @@ let aiPresetQuestion = '';
      * （用户反馈："AI 输出的回答 latex 也渲染失败，看起来十分费劲"）。
      * 判据直接复用 renderTextWithMath 里的 looksLikeMath：有 `\ ^ _ { } =` 或就是个短变量名。
      */
-    s = s.replace(/\$([^$\n]+?)\$/g, (m, tex) => (looksLikeInlineMath(tex) ? stashMath(tex, false) : m));
+    s = s.replace(/\$([^$\n]+?)\$/g, (m, tex) => {
+      const dec = decodeMathEntities(tex).trim();
+      if (!/\\/.test(dec) && (/[a-z]{2,}_[a-z]{2,}/.test(dec) || /[A-Za-z]_[a-z]{3,}/.test(dec) || /[a-z_]{3,}\s*\(\s*\)/.test(dec))) {
+        codes.push(tex);
+        return `\u0000C${codes.length - 1}\u0000`;
+      }
+      return looksLikeInlineMath(tex) ? stashMath(tex, false) : m;
+    });
 
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
@@ -16797,6 +18324,10 @@ let aiPresetQuestion = '';
     if (msg.formulaAsImage !== undefined) formulaAsImageAllowed = msg.formulaAsImage !== false;
     if (msg.visionModel !== undefined) configuredVisionModel = String(msg.visionModel || '');
     if (msg.visionConfigured !== undefined) visionConfigured = !!msg.visionConfigured;
+    if (msg.autoExplainCharts !== undefined) autoExplainCharts = msg.autoExplainCharts !== false;
+    if (msg.visionChartLocate !== undefined) visionChartLocateEnabled = msg.visionChartLocate !== false;
+    if (msg.llmConfigured !== undefined) llmConfigured = !!msg.llmConfigured;
+    else if (msg.hasKey !== undefined) llmConfigured = Boolean(msg.hasKey) || visionConfigured;
     syncAiStyleButtons();
     // 引擎标识变化 → 此后段落用新引擎重新翻译（旧引擎的缓存键不再命中）
     if (msg.engineTag && msg.engineTag !== currentEngineTag) {
