@@ -48,6 +48,8 @@ npm run package
 
 ```bash
 node scratch/llm-test/viewer-unit.js   # webview 侧单元测试（无需 API Key）
+node scratch/verify_fixes.js           # v2 版面引擎、图表解读、视觉定位与质量闸门综合回归测试
+node scratch/v2_arch_test.js           # v2 架构与视觉配置单测
 node scratch/scan_secrets.js           # 提交前密钥扫描
 ```
 

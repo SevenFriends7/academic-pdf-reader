@@ -17,6 +17,26 @@ export interface AnnotationItem {
   rects?: Array<{ left: number; top: number; width: number; height: number }>;
 }
 
+export interface ChartExplanationEntry {
+  text: string;
+  model?: string;
+  usedVision?: boolean;
+  at: number;
+}
+
+export interface VisionChartBox {
+  kind: 'figure' | 'table';
+  label: string;
+  /** 0..1000 归一化左上原点页面坐标 [x0, y0, x1, y1] */
+  box: [number, number, number, number];
+}
+
+export interface VisionChartsPageCache {
+  charts: VisionChartBox[];
+  model?: string;
+  at: number;
+}
+
 export interface PaperMetadata {
   pdfPath: string;
   pdfName: string;
@@ -24,6 +44,14 @@ export interface PaperMetadata {
   annotations: AnnotationItem[];
   translations: Record<string, string>;
   sentenceTranslations?: Record<string, string[]>;
+  /**
+   * AI 图表/表格解读缓存（内容指纹键 → 解读结果），持久化落盘，翻页或重开 PDF 秒出。
+   */
+  chartExplanations?: Record<string, ChartExplanationEntry>;
+  /**
+   * 视觉模型图表/表格精准框定位缓存（页码 → 0..1000 归一化包围框列表），按页落盘避免重复调用。
+   */
+  visionCharts?: Record<string, VisionChartsPageCache>;
   /**
    * AI 答疑记录。
    *
@@ -209,6 +237,8 @@ export class NotesStorageManager {
     if (Array.isArray(data.aiQa) && data.aiQa.length > 0) return true;
     if (data.translations && Object.keys(data.translations).length > 0) return true;
     if (data.sentenceTranslations && Object.keys(data.sentenceTranslations).length > 0) return true;
+    if (data.chartExplanations && Object.keys(data.chartExplanations).length > 0) return true;
+    if (data.visionCharts && Object.keys(data.visionCharts).length > 0) return true;
     if (data.pageArchive && Object.keys(data.pageArchive).length > 0) return true;
     return false;
   }
@@ -249,6 +279,8 @@ export class NotesStorageManager {
       aiQa: this.mergeUniqueById<AiQaItem>(prev.aiQa, current.aiQa),
       translations: mergedTranslations,
       sentenceTranslations,
+      chartExplanations: { ...(prev.chartExplanations || {}), ...(current.chartExplanations || {}) },
+      visionCharts: { ...(prev.visionCharts || {}), ...(current.visionCharts || {}) },
       pageArchive,
       visionStructure: { ...(prev.visionStructure || {}), ...(current.visionStructure || {}) }
     };
@@ -358,6 +390,14 @@ export class NotesStorageManager {
       annotations: data.annotations || [],
       translations: data.translations || {},
       sentenceTranslations: sentenceTranslations,
+      chartExplanations:
+        data.chartExplanations && typeof data.chartExplanations === 'object' && !Array.isArray(data.chartExplanations)
+          ? data.chartExplanations
+          : {},
+      visionCharts:
+        data.visionCharts && typeof data.visionCharts === 'object' && !Array.isArray(data.visionCharts)
+          ? data.visionCharts
+          : {},
       // 必须显式带回来：这个函数是"重建对象"，漏掉的字段会在下次保存时被静默丢掉
       aiQa: Array.isArray(data.aiQa) ? data.aiQa : [],
       pageArchive:

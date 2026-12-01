@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
 
 function escapeXml(unsafe) {
   return String(unsafe || '').replace(/[<>&'"]/g, (c) => {
@@ -68,18 +68,31 @@ function buildMarketVsix() {
     fs.copyFileSync(path.join(__dirname, 'THIRD-PARTY-NOTICES.md'), path.join(extDir, 'THIRD-PARTY-NOTICES.md'));
   }
 
-  // 复制 dist
-  fs.cpSync(distDir, path.join(extDir, 'dist'), { recursive: true });
-  fs.rmSync(path.join(extDir, 'dist', 'extension.js.map'), { force: true });
+  // 复制 dist（不含 source map）
+  fs.cpSync(distDir, path.join(extDir, 'dist'), {
+    recursive: true,
+    filter: (src) => !src.endsWith('.map'),
+  });
 
-  // 复制 media
-  fs.cpSync(mediaDir, path.join(extDir, 'media'), { recursive: true });
-  fs.rmSync(path.join(extDir, 'media', 'v2-engine.js.map'), { force: true });
+  // 复制 media（排除展示截图 media/screenshots/** 与 source map；商店截图由 README 的 CDN URL 提供）
+  fs.cpSync(mediaDir, path.join(extDir, 'media'), {
+    recursive: true,
+    filter: (src) => {
+      const rel = path.relative(mediaDir, src).replace(/\\/g, '/');
+      return rel !== 'screenshots' && !rel.startsWith('screenshots/') && !src.endsWith('.map');
+    },
+  });
 
-  // 复制 py（公式 sidecar）
+  // 复制 py（公式 sidecar，排除 __pycache__ 与 .pyc 缓存文件）
   const pyDir = path.join(__dirname, 'py');
   if (fs.existsSync(pyDir)) {
-    fs.cpSync(pyDir, path.join(extDir, 'py'), { recursive: true });
+    fs.cpSync(pyDir, path.join(extDir, 'py'), {
+      recursive: true,
+      filter: (src) => {
+        const base = path.basename(src);
+        return base !== '__pycache__' && !base.endsWith('.pyc');
+      },
+    });
   }
 
   // 商店规范 [Content_Types].xml
@@ -150,9 +163,24 @@ function buildMarketVsix() {
     fs.unlinkSync(vsixOutput);
   }
 
-  // 使用 PowerShell Zip 压缩打包为 .vsix
-  const psCmd = `powershell -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('${tempVsixDir}', '${vsixOutput}', [System.IO.Compression.CompressionLevel]::Optimal, $false)"`;
-  execSync(psCmd, { stdio: 'inherit' });
+  // 逐文件写入 ZIP 并强制使用正斜杠 `/`（Windows PowerShell CreateFromDirectory 会写入 `\`，可能导致扩展市场校验失败）
+  const escapedStage = tempVsixDir.replace(/'/g, "''");
+  const escapedOut = vsixOutput.replace(/'/g, "''");
+  const psScript = [
+    'Add-Type -AssemblyName System.IO.Compression',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    `$root = (Resolve-Path -LiteralPath '${escapedStage}').Path`,
+    `$zip = [System.IO.Compression.ZipFile]::Open('${escapedOut}', [System.IO.Compression.ZipArchiveMode]::Create)`,
+    'try {',
+    '  Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object FullName | ForEach-Object {',
+    "    $rel = $_.FullName.Substring($root.Length).TrimStart('\\', '/').Replace('\\', '/')",
+    '    [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal)',
+    '  }',
+    '} finally {',
+    '  $zip.Dispose()',
+    '}',
+  ].join('; ');
+  execFileSync('powershell', ['-NoProfile', '-Command', psScript], { stdio: 'inherit' });
 
   // 清理暂存目录
   fs.rmSync(tempVsixDir, { recursive: true, force: true });

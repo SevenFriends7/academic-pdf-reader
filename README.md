@@ -1,6 +1,6 @@
 # Bilingual Paper Reader (文献对照翻译阅读器)
 
-专为学术论文研读设计的 **VS Code 双语阅读扩展**：**左侧原版 PDF、右侧对照翻译、公式按版面原图显示、双向高光联动、划线便签批注、一键导出双语精读稿**。
+专为学术论文研读设计的 **VS Code 双语阅读扩展**：**左侧原版 PDF、右侧对照翻译与图表视觉解读、公式矢量化/原图自适应展示、双向高光联动、划线便签批注、一键导出双语精读稿**。
 
 [![VS Marketplace](https://vsmarketplacebadges.dev/version-short/paper-reader.academic-pdf-reader.svg)](https://marketplace.visualstudio.com/items?itemName=paper-reader.academic-pdf-reader)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/SevenFriends7/academic-pdf-reader/blob/main/LICENSE)
@@ -23,78 +23,66 @@
 
 ## ✨ 核心功能
 
-1. **📖 双栏阅读与阅读顺序修复**
-   - **左栏原版渲染**：基于 PDF.js 完整渲染原版 PDF，保留矢量清晰度与原始排版。
-   - **智能分段**：自动识别单/双栏、修复跨栏续句与折行断词；图注/标题不再误吞正文。
+1. **📖 双栏阅读与 v2.0 2D 空间版面引擎**
+   - **左栏原版渲染**：基于 PDF.js 完整渲染原版 PDF，保留矢量清晰度、原始排版与四套护眼纸张主题（白纸 / 羊皮 / 竹青 / 暗夜，自动联动 VS Code 主题）。
+   - **智能分段与去噪**：自动识别单/双栏、修复跨栏/跨页续句与折行断词；首页作者/机构块自动归类为只读元信息，不误判为表格或正文；兼容编号式 `[12]` 与作者-年份式参考文献及长 URL 链接。
    - **公式碎片合并**：同一视觉行里的公式上下标与正文合并成一条段落，不再把一段解释拆成十几张顺序错乱的卡片。
 
-2. **🧮 智能公式展示（矢量 KaTeX + 版面原图按需结合）**
-   - **单行独立公式矢量化**：单行独立公式若能完整重建为规范 LaTeX 且通过 KaTeX 校验，直接以高清矢量 KaTeX 渲染（免截图裁切、无模糊底噪、自动适配护眼/深色主题，支持复制 LaTeX 与「讲透这条公式」一键问 AI）。
-   - **复杂多行结构版面裁图**：包含矩阵、多行优化方程、长求和积分等二维复杂结构的公式，自动走版面原图裁切，保证排版 100% 不走样。
-   - **编号公式精准识别**：行尾带独立编号（如 `(1)`、`(2)`、`(3)`）的行间公式自动识别为公式卡并剥离编号，绝不误入翻译队列被当成正文糊成中文。
-   - **行内公式与符号**：KaTeX 渲染，可选中、可复制；译文中行内符号（如 `(i, j)`、`Eq. 5`）按原文真实记号显示，不再被粗暴折叠为占位标记。
-   - **符号表 / 术语表**（NOMENCLATURE、NOTATION、SYMBOLS…）：整块按版面原图显示，避免逐行硬拆导致符号被劈开。
+2. **📊 图表与表格智能解读（视觉精准定位 + 极速流式讲解）**
+   - **直接读懂图表，告别鸡肋 Excel 网格**：右侧不再把表格硬渲染成拥挤的 Excel 风格表格，也不做枯燥的图注逐字直译，而是自动将图/表、多子表与题注合为单张卡片，由视觉模型自然讲清核心结论、表头指标含义、符号缩写与读图要点。
+   - **视觉模型精准找图 + PDF 几何对齐**：对含图页自动叠加 `0–1000` 外缘坐标标尺调用视觉模型框定整张图表（含代码对比图、无边框多子图与完整表尾行），并与 PDF 矢量底线、图框及双栏栏缝精准吸附对齐；按页持久化落盘缓存，二次翻页/重开秒出，纯文字页自动跳过。
+   - **默认启用 DeepSeek V4.1 Flash 极速识图**：DeepSeek 端点自动解析至 `deepseek-flash`（关闭隐藏思考链，首字响应 1~2 秒），内置 `HTTP 503/429` 自动退避重试与文本模型平滑降级；原始图注、提取的 Markdown 数据与图内标签默认折叠收起备查。
 
-3. **⚡ 鼠标划词双向高光联动**
-   - **左选右亮**：在左侧 PDF 选中任意英文字句，右侧译文卡片立即高亮并自动滚动对齐。
-   - **右点左闪**：点击右侧卡片或句对，左侧 PDF 精确定位到原文坐标，逐字符贴合。
-   - **译文可调字号**：右侧译文卡片正文大小随你——鼠标在右栏时 `Ctrl+滚轮`，或 `Ctrl+Alt+=` / `Ctrl+Alt+-` / `Ctrl+Alt+0`，或右栏标题栏的 `A−` / `A+`；只缩放正文，段号与按钮不变，改完自动记住（每篇论文共用同一档）。
+3. **🧮 智能公式展示（矢量 KaTeX + 版面原图按需结合）**
+   - **单行独立公式矢量化**：单行独立公式若能完整重建为规范 LaTeX 且通过 KaTeX 校验，直接以高清矢量 KaTeX 渲染（自动适配护眼/深色主题，支持复制 LaTeX 与「讲透这条公式」一键问 AI）。
+   - **复杂多行结构版面裁图**：包含矩阵、多行优化方程、长求和积分等二维复杂结构的公式自动走版面原图裁切，保证排版 100% 不走样。
+   - **行内公式与代码区分**：行内数学公式采用 KaTeX 排版，而程序代码标识符（如 `open_gripper()`、`best_grasp_cam`）保持清晰的行内代码样式，不被误渲染为数学下标。
+   - **框选区域视觉识别**：工具栏内置「框选识别」，支持对 PDF 任意公式、图表或扫描区域拖框截图，一键转 LaTeX、视觉翻译或带图讲解。
 
-4. **✍️ 划线高亮与便签批注**
-   - **浮动工具条**：划选文字即弹出工具栏，提供 4 色荧光高亮（🟨核心要点 / 🟩实验数据 / 🟦方法公式 / 🟥疑难待查）、便签与即时翻译。
-   - **批注管理**：按页汇总、修改、删除，永久保存在本地。
+4. **⚡ 鼠标划词双向高光联动**
+   - **左选右亮 / 右点左闪**：在左侧 PDF 选中任意英文字句，右侧译文卡片立即高亮并自动滚动对齐；点击右侧卡片或句对，左侧 PDF 逐字符贴合高亮（图表卡片同步框选整块图表区域）。
+   - **译文可调字号**：鼠标在右栏时 `Ctrl+滚轮`，或 `Ctrl+Alt+=` / `Ctrl+Alt+-` / `Ctrl+Alt+0`，或右栏标题栏的 `A−` / `A+`；只缩放正文，改完自动记住。
 
-5. **📝 一键导出双语精读稿**
-   - **Markdown**：按页生成「原文 → 双语对照 → 我的批注 → AI 答疑」，带 YAML 头部，可直接导入 Obsidian / Notion。
-   - **高光批注 PDF**：按原文坐标绘制高光，附页边序号与译文批注附录，适合打印与分享。
+5. **✍️ 划线高亮、便签批注与 Zotero 联动**
+   - **浮动工具条**：划选文字即弹出工具栏，提供 4 色荧光高亮（🟨核心要点 / 🟩实验数据 / 🟦方法公式 / 🟥疑难待查）、便签与即时翻译，永久保存在本机扩展存储目录。
+   - **Zotero 只读联动**：打开论文时自动认领本机 Zotero 文献元数据、高亮批注与全文索引（只读不改库，可随时在设置中关闭）。
 
-6. **🤖 论文级 AI 导师问答**
-   - 结合当前段落、公式和实验上下文提问，支持标准 / 简洁 / 专家等回答风格；聚焦公式时会带上规范 LaTeX 逐符号讲解。
+6. **📝 一键导出双语精读稿 & 论文级 AI 问答**
+   - **Markdown / 高光批注 PDF**：按页生成「原文 → 双语对照 / 图表解读 → 我的批注 → AI 答疑」精读稿（带 YAML 头部，可直接导入 Obsidian / Notion），或导出带原文坐标高光与附录的批注 PDF。
+   - **全局统一 AI 问答**：支持结合全文上下文、规范公式 LaTeX 或图表截图连续追问，支持简洁 / 标准 / 专家三种回答篇幅。
 
 ---
 
 ## 🆕 最近更新
 
-- **1.8.8**：译文卡片字号可调——鼠标在右栏时 `Ctrl+滚轮`、`Ctrl+Alt+=` / `Ctrl+Alt+-` / `Ctrl+Alt+0`、或右栏标题栏的 `A−` / `A+`；只缩放正文不改版式，自动写回设置，每篇论文共用同一档。
-- **1.8.7**：无规则线表格也能认出来——"列网格 + 纯数字列"两条信号（评分表/消融表没有框线也不再被当正文翻译），参考文献按 `[n]` 一条一段；跨栏续接可以跳过页底脚注与行间公式，`super-` / `vised` 这种被栏边界折开的词能拼回去。
-- **1.8.5**：跨页续接——一页排不下、被页边界切成两半的句子现在合成一张卡（本页首段小写开头 + 上一页末段未收句才合并，卡片标「⟵ 承接第 N 页」）；上一页的机构块、本页的表格行、`where …` 公式解释子句都不会被误粘。53 页基准 `lower-start` 63→43。
-- **1.8.4**：CMMIB 的 ε 在文本层就归一化，`cleanText` 不再残留 U+000F 控制符（基准里 ctrl-glyph 33→14）。
-- **1.8.3**：版式判断改为文档自适应 + 矢量结构（不依赖单篇论文常量）——脚注认页底分隔线、Algorithm 认上下框线、表格按通栏横线整块剔除；正文字号/页边距/公式基线全部按页面统计走，纯文本层 + 矢量图元，不用本地模型。
-- **1.8.2**：修复 VAE 论文暴露的版面问题——算法伪代码不再被当正文翻译；页底脚注不再并进正文；`∫`/`∏`/`∑` 基线漂移的行内公式并回原行；∫/∏ 等短公式进 `⟦…⟧` 占位；裸 LaTeX 命令渲染前转 Unicode。
-- **1.8.1**：从阅读器切到其他文件再切回来不再重新加载——保留页码、滚动位置与已加载的 PDF/译文；同时修多篇 PDF 切标签时导出用错论文数据的问题。
-- **1.8.0**：纸张主题联动 VS Code——选「暗夜」纸张自动切到深色主题，切回白纸/羊皮/竹青或关闭阅读器恢复原主题；本来就是深色主题则不改。
-- **1.7.4**：修复逐句对齐反复失败——`i.i.d.` / `w.r.t.` 等学术缩写与列表编号不再被当句末；整段译文句数与英文句数严格相等时自动按句对齐；「重新尝试逐句对齐 / 重译」现在会真正绕过宿主缓存重新请求。
-- **1.7.3**：修复整页大表被误判为双栏导致的正文碎片（`7.05%.` 单独成段、列表项被拆开），表格注不再吞掉整张表；`Table 1 compares…` 这类正文引用不再把章节标题标成图表标签；编号列表项不再被当标题；公式段不再因单个符号片段被降级成正文。
-- **1.7.2**：纯 LaTeX（Computer Modern）论文不再整篇被识别成公式——按整页字体统计区分 CMR/CMSS 正文与公式字体；连续编号式子不再拼成错误 LaTeX；作者栏人名与折行 URL/DOI 不再被公式吞掉。
-- **1.7.1**：修复扩展详情页三张界面预览图不显示的问题（README 图片改为绝对 HTTPS CDN 地址）。
-- **1.7.0**：智能公式展示模式——单行独立公式直接走高清矢量 KaTeX 渲染（跳过截图裁切，支持直接复制与 AI 答疑），复杂多行与矩阵保持原图裁切；修复编号式子（如 `(2)`、`(3)`）被误判为散文而漏卡/翻译胡乱糊词的问题；优化译文公式符号清洗与 PDF 句子划线高亮二次凝聚。
-- **1.6.32**：文档重构与各模块说明完善。
-- **1.6.31**：修复段落顺序（图注误判、公式碎片乱序）、公式裁图上下留白、符号表按版面原图显示；翻译回包后补裁图；混排段落送翻前清洗公式。
-- **1.6.20**：新增**本地公式识别**（可选，默认关闭）：用本机 PP-FormulaNet 把公式裁图转成 LaTeX，供精读稿导出、问 AI 与公式索引使用。详见 [docs/formula-local-model.md](https://github.com/SevenFriends7/academic-pdf-reader/blob/main/docs/formula-local-model.md)。
+- **2.1.0**：图表智能解读与视觉精准定位里程碑版本——
+  - **视觉精准找图 + PDF 几何对齐**：含图页自动通过 `0–1000` 标尺截图调用 `deepseek-flash`（非思考极速模式）精准框定完整图表/表格（含代码对比图与表尾行），结合 PDF 矢量底线与双栏栏缝吸附对齐，按页持久化缓存；
+  - **右侧全面升级为「图表/表格解读」卡片**：彻底移除鸡肋 Excel 网格样式与生硬图注直译，改用自然流畅的识图讲解，原始图注/Markdown 默认折叠备查；内置 `HTTP 503/429` 自动退避重试与平滑降级；
+  - **版面与渲染精修**：首页多栏上标作者块不再被误判为「数据表格」；全面支持无编号作者-年份参考文献与长 URL 译文质量校验；修复 `snake_case` 代码标识符被误按 KaTeX 公式下标渲染的问题。
+- **2.0.11**：全面增强版面、公式与表格识别稳定性——行内公式防正文泄漏、独立公式 LaTeX 清洗与 KaTeX 校验、无题注稀疏假表否决、首页作者/元信息自动只读归类。
+- **2.0.9**：AI 问答全局统一会话优化与界面栏目精简（移除冗余「公式·符号」侧栏，聚焦对照阅读与问答）。
+- **2.0.7**：推出 v2.0 2D 空间版面引擎（XY-Cut + 2D 数学 AST）、四大纸张主题高光联动、框选区域多模态视觉识别与 Zotero 只读联动。
+- **1.8.8**：译文卡片字号可调（`Ctrl+滚轮` / `Ctrl+Alt+=` / `A−` `A+`），自动持久化记住偏好。
 - 完整版本记录见 [CHANGELOG.md](https://github.com/SevenFriends7/academic-pdf-reader/blob/main/CHANGELOG.md)。
 
 ---
 
-## 🔑 翻译引擎与 API Key 配置
+## 🔑 翻译与视觉引擎配置
 
-插件支持三种翻译引擎，**选模型、填 Key 即可使用**：
+插件支持两种模式，**选模型、填 Key 即可使用**：
 
-### 1. 内置免费翻译（开箱即用）
-无需 API Key。打开 PDF 后点击右上角 **「设置」→「切换为内置免费翻译引擎」**。
-
-### 2. DeepSeek / OpenAI 兼容大模型（推荐）
-支持 DeepSeek (`deepseek-chat` / `deepseek-reasoner`)、Kimi、通义千问、智谱 GLM、OpenAI (GPT-4o) 等。
+### 1. DeepSeek / OpenAI 兼容大模型（推荐）
+支持 DeepSeek（正文翻译 `deepseek-chat` + 识图定位与图表解读自动调用 **DeepSeek V4.1 Flash `deepseek-flash`**）、Kimi、通义千问（Qwen-VL）、智谱 GLM（GLM-4V）、OpenAI（GPT-4o）及任意 OpenAI 兼容端点。
 
 1. 打开任意 PDF，点击右上角 **「设置」**；
 2. 选择 **「配置模型 API (DeepSeek / Kimi / 通义 / OpenAI …)」**；
 3. 从列表选择模型（会自动带出 API 端点 URL）；
 4. 粘贴 API Key 保存。
 
-DeepSeek Key 可在 [platform.deepseek.com](https://platform.deepseek.com/) 创建。
+> 💡 使用 DeepSeek 时只需填好主 API Key，图表识图与视觉找图会自动调用 `deepseek-flash`，无需额外配置；若想单独指定其他视觉模型，可在命令面板运行 **「配置视觉识别引擎」** 或设置 `academicReader.visionModel`。DeepSeek Key 可在 [platform.deepseek.com](https://platform.deepseek.com/) 创建。
 
-### 3. Google Gemini 官方 API（学术理解强，有免费额度）
-1. 点击 **「设置」→「配置 Google Gemini API Key」**；
-2. 粘贴 [Google AI Studio](https://aistudio.google.com/app/apikey) 创建的 Key，插件会自动校验。
+### 2. 内置免费翻译（免 Key 开箱即用）
+无需 API Key。打开 PDF 后点击右上角 **「设置」→「切换为内置免费翻译引擎」**（图表自动解读与 AI 问答仍需配置大模型 Key）。
 
 > 💡 也可通过 `Ctrl+Shift+P` → `配置学术翻译引擎`，或在 VS Code 设置中搜索 `academicReader` 调整并发、目标语言、问答风格等。
 
@@ -117,16 +105,16 @@ DeepSeek Key 可在 [platform.deepseek.com](https://platform.deepseek.com/) 创�
 
 | 设置 | 默认 | 说明 |
 | --- | --- | --- |
-| `academicReader.formulaAsImage` | `true` | 独立公式按版面原图裁切；关闭则用 KaTeX 重建 |
-| `academicReader.translationFontSize` | `13.5` | 右侧译文卡片正文字号（px，11~24）。右栏 Ctrl+滚轮 / Ctrl+Alt+= / Ctrl+Alt+- / Ctrl+Alt+0，或标题栏 A−A+ 调整，自动写回 |
+| `academicReader.autoExplainCharts` | `true` | 翻页时自动为图表/表格卡片生成易懂解读（自动调用 DeepSeek V4.1 Flash 等视觉模型识图） |
+| `academicReader.visionChartLocate` | `true` | 对含图页启用视觉模型 + `0–1000` 标尺精准定位图表边框并按页落盘缓存；关闭则仅用本地启发式找图 |
+| `academicReader.visionModel` | 空 | 视觉识图模型名（留空时 DeepSeek 端点自动使用 `deepseek-flash`；也可填 `qwen-vl-max`、`gpt-4o` 等） |
+| `academicReader.formulaAsImage` | `true` | 复杂独立公式按版面原图裁切；关闭则全部用 KaTeX 重建 |
+| `academicReader.translationFontSize` | `13.5` | 右侧译文卡片正文字号（px，11~24）。右栏 `Ctrl+滚轮` / `Ctrl+Alt+=` / 标题栏 `A−A+` 调整，自动写回 |
 | `academicReader.followPaperTheme` | `true` | 选「暗夜」纸张时把 VS Code 切到深色主题；切回浅色纸张/关闭阅读器时恢复原主题 |
 | `academicReader.retainPdfContext` | `true` | 切到其他文件再回来不重新加载 PDF（保留页码/滚动/译文）；关闭可省内存，需 Reload Window |
-| `academicReader.paperThemeDark` | `Default Dark Modern` | 「暗夜」纸张对应的 VS Code 颜色主题名 |
-| `academicReader.segmentationEngine` | `local` | `local` 纯本地；`auto` 可疑页请视觉模型；`vision` 每页都请视觉模型 |
-| `academicReader.visionModel` | 空 | 视觉分割使用的多模态模型（如 `deepseek-flash`、`qwen-vl-max`） |
-| `academicReader.visionSurgery` | `true` | 允许视觉模型合并/拆分段落（只改分段，不动坐标） |
-| `academicReader.formulaModel.enabled` | `false` | 启用本地公式识别 |
-| `academicReader.formulaModel.pythonPath` | 空 | 装了 paddleocr 的 Python 解释器路径 |
+| `academicReader.zoteroIntegration` | `true` | 自动只读认领本机 Zotero 文献元数据、高亮批注与全文索引 |
+| `academicReader.segmentationEngine` | `local` | 版面分段引擎：`local` 纯本地（推荐）；`auto` 可疑页请视觉模型；`vision` 每页请视觉模型 |
+| `academicReader.formulaModel.enabled` | `false` | 启用本机 PP-FormulaNet 本地公式识别 |
 | `academicReader.translateConcurrency` | `3` | 同时翻译请求数（1~8），遇到限流可调低 |
 | `academicReader.targetLanguage` | `zh-CN` | 目标语言 |
 | `academicReader.autoTranslate` | `true` | 翻页时自动翻译当前页 |
@@ -154,9 +142,9 @@ code --install-extension academic-pdf-reader-<version>.vsix --force
 
 ## 🔒 数据与隐私
 
-- 译文、批注、精读稿缓存保存在本机扩展存储目录，不上传服务器。
-- API Key 保存在 VS Code 设置中；只有翻译 / AI 问答请求会发送到你所配置的模型端点。
-- 视觉分割开启时，会把**当前页截图**发送给你配置的视觉模型；不需要时可将 `segmentationEngine` 设为 `local`。
+- 译文、批注、图表定位/解读缓存与精读稿归档全部保存在本机扩展私有存储目录，不上传第三方服务器。
+- API Key 仅保存在本机 VS Code 设置中；只有翻译、AI 问答与图表解读/定位请求会发送到你配置的模型端点。
+- 开启 `academicReader.visionChartLocate` 或 `academicReader.autoExplainCharts` 时，会将含图页的标尺缩略图或图表裁图发送到你配置的视觉模型（按页缓存，纯文字页不发送）；不需要时可在设置中随时关闭。
 
 ---
 

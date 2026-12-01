@@ -506,7 +506,18 @@ export class PdfDualReaderProvider implements vscode.CustomReadonlyEditorProvide
               // 重开论文/重启窗口都保持
               transFontSize: vscode.workspace
                 .getConfiguration('academicReader')
-                .get<number>('translationFontSize', 13.5)
+                .get<number>('translationFontSize', 13.5),
+              // 图表 AI 自动解读开关 & 视觉精准定位开关 & 模型就绪状态
+              autoExplainCharts: vscode.workspace
+                .getConfiguration('academicReader')
+                .get<boolean>('autoExplainCharts', true),
+              visionChartLocate: vscode.workspace
+                .getConfiguration('academicReader')
+                .get<boolean>('visionChartLocate', true),
+              visionConfigured: resolveVisionProviderConfig().isConfigured,
+              llmConfigured:
+                Boolean((vscode.workspace.getConfiguration('academicReader').get<string>('apiKey', '') || '').trim()) ||
+                resolveVisionProviderConfig().isConfigured
             });
             // Zotero 认领是"锦上添花"，绝不 await 在这个分支里：
             // 本地接口探测最长 4 秒，放在这里会让首屏白屏 4 秒。
@@ -829,6 +840,187 @@ export class PdfDualReaderProvider implements vscode.CustomReadonlyEditorProvide
           break;
         }
 
+        // 流式 AI 图表/表格解读（替代右侧鸡肋的 Excel 表格与干瘪图注直译）
+        case 'requestChartExplain': {
+          const {
+            requestId,
+            page,
+            paraIndex,
+            cacheKey,
+            kind,
+            label,
+            captionText,
+            tableMarkdown,
+            figureLabels,
+            pageContext,
+            fullText,
+            imageDataUrl,
+            force
+          } = message;
+          const key = String(cacheKey || '');
+          const existing = !force && key && paperData.chartExplanations ? paperData.chartExplanations[key] : undefined;
+          if (existing && existing.text && existing.text.trim()) {
+            webviewPanel.webview.postMessage({
+              type: 'chartExplainDone',
+              requestId,
+              page,
+              paraIndex,
+              cacheKey: key,
+              explanation: existing.text,
+              model: existing.model || '',
+              usedVision: Boolean(existing.usedVision),
+              fromCache: true
+            });
+            break;
+          }
+          try {
+            const result = await this.translator.streamChartExplanation(
+              {
+                requestId: String(requestId || ''),
+                kind: kind === 'table' ? 'table' : 'figure',
+                label: String(label || ''),
+                captionText: typeof captionText === 'string' ? captionText : '',
+                tableMarkdown: typeof tableMarkdown === 'string' ? tableMarkdown : '',
+                figureLabels: Array.isArray(figureLabels) ? figureLabels : [],
+                pageContext: typeof pageContext === 'string' ? pageContext : '',
+                fullText: typeof fullText === 'string' ? fullText : '',
+                page: Number(page) || undefined,
+                imageDataUrl: typeof imageDataUrl === 'string' ? imageDataUrl : ''
+              },
+              (chunk) => {
+                webviewPanel.webview.postMessage({
+                  type: 'chartExplainDelta',
+                  requestId,
+                  page,
+                  paraIndex,
+                  cacheKey: key,
+                  chunk
+                });
+              },
+              (meta) => {
+                webviewPanel.webview.postMessage({
+                  type: 'chartExplainStart',
+                  requestId,
+                  page,
+                  paraIndex,
+                  cacheKey: key,
+                  usedVision: meta.usedVision,
+                  model: meta.model
+                });
+              }
+            );
+            if (key) {
+              paperData.chartExplanations = paperData.chartExplanations || {};
+              paperData.chartExplanations[key] = {
+                text: result.explanation,
+                model: result.model,
+                usedVision: result.usedVision,
+                at: Date.now()
+              };
+              try {
+                await this.storageManager.savePaperData(document.uri, paperData);
+              } catch (saveErr: any) {
+                console.warn('[AcademicReader] 保存图表解读缓存失败:', saveErr?.message);
+              }
+            }
+            webviewPanel.webview.postMessage({
+              type: 'chartExplainDone',
+              requestId,
+              page,
+              paraIndex,
+              cacheKey: key,
+              explanation: result.explanation,
+              model: result.model,
+              usedVision: result.usedVision,
+              ttftMs: result.ttftMs,
+              totalMs: result.totalMs
+            });
+          } catch (err: any) {
+            if (err && err.kind === 'aborted') break;
+            const errKind = err && err.kind ? String(err.kind) : 'unknown';
+            webviewPanel.webview.postMessage({
+              type: 'chartExplainError',
+              requestId,
+              page,
+              paraIndex,
+              cacheKey: key,
+              kind: errKind,
+              needsConfig: errKind === 'no-key',
+              errorText: this.describeError(err)
+            });
+          }
+          break;
+        }
+
+        case 'cancelChartExplain': {
+          this.translator.cancelChartExplain(String(message.requestId || ''));
+          break;
+        }
+
+        // 视觉模型精准定位整页图表/表格区域（0..1000 标尺坐标对齐 + 按页落盘缓存）
+        case 'requestVisionChartLocate': {
+          const { requestId, page, imageDataUrl, hintLabels, force } = message;
+          const pageKey = String(Number(page) || 0);
+          const cached =
+            !force && pageKey !== '0' && paperData.visionCharts && paperData.visionCharts[pageKey]
+              ? paperData.visionCharts[pageKey]
+              : undefined;
+          if (cached && Array.isArray(cached.charts)) {
+            webviewPanel.webview.postMessage({
+              type: 'visionChartLocateResult',
+              requestId,
+              page,
+              charts: cached.charts,
+              model: cached.model || '',
+              fromCache: true
+            });
+            break;
+          }
+          try {
+            const result = await this.translator.locatePageCharts({
+              requestId: String(requestId || ''),
+              page: Number(page) || 1,
+              imageDataUrl: String(imageDataUrl || ''),
+              hintLabels: Array.isArray(hintLabels) ? hintLabels : []
+            });
+            if (pageKey !== '0') {
+              paperData.visionCharts = paperData.visionCharts || {};
+              paperData.visionCharts[pageKey] = {
+                charts: result.charts,
+                model: result.model,
+                at: Date.now()
+              };
+              try {
+                await this.storageManager.savePaperData(document.uri, paperData);
+              } catch (saveErr: any) {
+                console.warn('[AcademicReader] 保存视觉图表定位缓存失败:', saveErr?.message);
+              }
+            }
+            webviewPanel.webview.postMessage({
+              type: 'visionChartLocateResult',
+              requestId,
+              page,
+              charts: result.charts,
+              model: result.model,
+              totalMs: result.totalMs
+            });
+          } catch (err: any) {
+            if (err && err.kind === 'aborted') break;
+            webviewPanel.webview.postMessage({
+              type: 'visionChartLocateError',
+              requestId,
+              page,
+              errorText: this.describeError(err)
+            });
+          }
+          break;
+        }
+
+        case 'cancelVisionChartLocate': {
+          this.translator.cancelChartLocate(String(message.requestId || ''));
+          break;
+        }
+
         // 框选区域 / 公式卡片多模态视觉识别（公式转 LaTeX / 区域视觉翻译 / 截图讲解）
         case 'requestSnipRecognition': {
           const { requestId, mode, imageDataUrl, localHintLatex, localHintText, page, paraIndex } = message;
@@ -928,6 +1120,9 @@ export class PdfDualReaderProvider implements vscode.CustomReadonlyEditorProvide
             visionConfigured: vcfg.isConfigured,
             visionModelResolved: vcfg.model,
             visionReason: vcfg.reason || '',
+            autoExplainCharts: cfg.get<boolean>('autoExplainCharts', true),
+            visionChartLocate: cfg.get<boolean>('visionChartLocate', true),
+            llmConfigured: Boolean(apiKey) || vcfg.isConfigured,
             engineTag: this.engineTag(),
             available: [configuredModel],
             listError: '',

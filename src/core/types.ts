@@ -82,6 +82,8 @@ export interface RawPageGraphics {
   hLines: VectorHLine[];
   vLines: VectorVLine[];
   rects: VectorRect[];
+  /** Embedded bitmap / XObject image bounding boxes in PDF bottom-up coordinates */
+  images?: VectorRect[];
 }
 
 export interface TableRegionBox {
@@ -100,6 +102,7 @@ export interface ClassifiedPageVectors extends RawPageGraphics {
   tableRegions: TableRegionBox[];
   algoBoxes: TableRegionBox[];
   footnoteRules: VectorHLine[];
+  images: VectorRect[];
 }
 
 /**
@@ -179,6 +182,31 @@ export interface ParagraphSegment<TSpan = unknown> {
   _hadLeadingSpace?: boolean;
 }
 
+export interface ChartMeta {
+  /** 'figure' for figures/charts/diagrams/schemes, 'table' for data tables */
+  kind: 'figure' | 'table';
+  /** Concise identifier, e.g. 'Figure 1', 'Table 2', '图 3', or '数据表格' */
+  label: string;
+  /** Original caption text when available */
+  captionText: string;
+  /** Table paragraph IDs absorbed into this unified chart/table card */
+  absorbedTableIds?: number[];
+  /** Combined structured Markdown of absorbed table(s) for AI context & optional copy */
+  tableMarkdown?: string;
+  /** Combined non-empty table headers for AI context */
+  tableHeaders?: string[];
+  /** Total row count across absorbed table(s) */
+  tableRowCount?: number;
+  /** Extracted internal figure labels (axes, legends, subplots, diagram nodes) */
+  figureLabels?: string[];
+  /** Top-down PDF bounding rect covering the full figure/table + caption for vision cropping & highlight */
+  cropRect?: TopDownRect;
+  /** True when cropRect has been verified/snapped by multimodal visual chart grounding */
+  visionGrounded?: boolean;
+  /** Set on child table paragraphs that were merged into a parent caption card (suppressed from duplicate rendering) */
+  absorbedIntoParaId?: number;
+}
+
 export interface AcademicParagraph<TSpan = unknown> {
   id: number;
   type: ParagraphType;
@@ -204,6 +232,8 @@ export interface AcademicParagraph<TSpan = unknown> {
   tableMarkdown?: string;
   tableHeaders?: string[];
   tableRows?: string[][];
+  /** Unified chart/figure/table metadata for AI chart explanation cards */
+  chartMeta?: ChartMeta;
   /** PDF bottom-up bounds */
   minX: number;
   maxX: number;

@@ -229,6 +229,11 @@ const COMMON_MODELS: { label: string; description: string; endpoint: string }[] 
     endpoint: 'https://api.deepseek.com/v1'
   },
   {
+    label: 'deepseek-flash',
+    description: 'DeepSeek V4.1 Flash（支持识图、理解更强，推荐）',
+    endpoint: 'https://api.deepseek.com/v1'
+  },
+  {
     label: 'deepseek-reasoner',
     description: 'DeepSeek 推理模型：更强，但更慢更贵',
     endpoint: 'https://api.deepseek.com/v1'
@@ -389,8 +394,8 @@ async function configureVisionLLM(config: vscode.WorkspaceConfiguration) {
 
   const modelIn = await vscode.window.showInputBox({
     title: '配置视觉模型名称',
-    prompt: '支持图片输入的多模态模型名（如 qwen-vl-max、Qwen/Qwen2.5-VL-72B-Instruct、gemini-2.5-flash、gpt-4o）',
-    value: preset.defaultModel || curModel || 'qwen-vl-max',
+    prompt: '支持图片输入的多模态模型名（如 deepseek-flash、qwen-vl-max、gemini-2.5-flash、gpt-4o）',
+    value: preset.defaultModel || curModel || 'deepseek-flash',
     ignoreFocusOut: true
   });
   if (modelIn === undefined || !modelIn.trim()) return;

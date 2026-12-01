@@ -7,7 +7,7 @@
     "color": "#0b578a",
     "theme": "dark"
   },
-  "version": "2.0.11",
+  "version": "2.1.0",
   "publisher": "paper-reader",
   "license": "MIT",
   "repository": {
@@ -223,7 +223,7 @@
         "academicReader.visionModel": {
           "type": "string",
           "default": "",
-          "description": "【视觉多模态模型】用于框选公式转 LaTeX、区域视觉翻译、带图问 AI 以及可选整页视觉分割的模型名称（必须支持图片输入，例如 qwen-vl-max、Qwen/Qwen2.5-VL-72B-Instruct、gpt-4o、gemini-2.5-flash、glm-4v-plus）。留空时若主模型支持视觉则沿用主模型；若主模型是纯文本模型（如 deepseek-chat），框选公式仍可使用内置离线 2D 公式重建，也可随时配置此项解锁高精度多模态视觉识别。"
+          "description": "【视觉多模态模型】用于图表识图解读、框选公式转 LaTeX、区域视觉翻译与带图提问的模型名称（必须支持图片输入，推荐 deepseek-flash、qwen-vl-max、gpt-4o、gemini-2.5-flash）。留空时：若使用 DeepSeek 端点将自动调用支持识图的 DeepSeek V4.1 Flash（deepseek-flash）；其他端点则沿用支持视觉的主模型。"
         },
         "academicReader.segmentationEngine": {
           "type": "string",
@@ -325,6 +325,16 @@
           "type": "boolean",
           "default": true,
           "description": "翻页时是否自动预翻译当前页面段落"
+        },
+        "academicReader.autoExplainCharts": {
+          "type": "boolean",
+          "default": true,
+          "description": "【图表解读】翻页时对图/表卡片自动生成易懂解读（自动调用 DeepSeek V4.1 Flash 等视觉模型识图解析图注、表头、符号与要点）；关闭后可按需在卡片上手动触发。"
+        },
+        "academicReader.visionChartLocate": {
+          "type": "boolean",
+          "default": true,
+          "description": "【视觉图表定位】对含图表的页面自动调用视觉模型（如 DeepSeek V4.1 Flash）结合 0–1000 标尺坐标精确定位整张图/表的完整边框并与 PDF 几何对齐，按页持久化缓存避免重复调用；关闭则仅使用本地启发式找图。"
         },
         "academicReader.zoteroIntegration": {
           "type": "boolean",
